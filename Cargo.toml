@@ -1,0 +1,65 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/unbatch-auth",
+    "crates/unbatch-kalkan-worker",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/unbatch/unbatch-auth"
+keywords = ["authentication", "oidc", "ldap", "totp", "cef"]
+categories = ["authentication", "web-programming", "cryptography"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+async-trait = "0.1"
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
+tracing = "0.1"
+base64 = "0.22"
+hex = "0.4"
+zeroize = { version = "1", features = ["derive"] }
+subtle = "2"
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
+rand = "0.8"
+uuid = { version = "1", features = ["v4"] }
+roxmltree = "0.21"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+debug = "line-tables-only"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unfulfilled_lint_expectations = "deny"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "warn"
+private_intra_doc_links = "warn"
+invalid_codeblock_attributes = "warn"
+bare_urls = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+ptr_as_ptr = "warn"
+borrow_as_ptr = "warn"
+ref_as_ptr = "warn"
+await_holding_lock = "warn"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+missing_safety_doc = "deny"
+clone_on_ref_ptr = "warn"

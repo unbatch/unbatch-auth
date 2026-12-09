@@ -1,0 +1,17 @@
+/target/
+.afk/
+*.log
+*.p12
+*.pfx
+*.key
+*.pem
+*.cer
+*.crl
+*.so
+*.dll
+*.dylib
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

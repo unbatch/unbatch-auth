@@ -1,0 +1,140 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    name: Clippy, Feature Matrix & Packaging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy --locked --workspace --lib --bins --all-features -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::undocumented_unsafe_blocks -D clippy::multiple_unsafe_ops_per_block -D clippy::await_holding_lock -D clippy::large_futures
+      - run: cargo clippy --locked -p unbatch-auth --no-default-features --lib -- -D warnings
+      - run: cargo clippy --locked -p unbatch-auth --no-default-features --features totp --lib -- -D warnings
+      - run: cargo clippy --locked -p unbatch-auth --no-default-features --features "totp,axum" --lib -- -D warnings
+      - name: Clippy single-feature --lib permutations
+        run: |
+          for feat in local oidc ldap kz cef postgres axum; do
+            echo "==> clippy --no-default-features --features $feat --lib"
+            cargo clippy --locked -p unbatch-auth --no-default-features --features "$feat" --lib -- -D warnings
+          done
+      - run: cargo clippy --locked -p unbatch-auth --no-default-features --features "local,cef,axum" --all-targets -- -D warnings
+      - run: cargo clippy --locked -p unbatch-auth --all-targets -- -D warnings
+      - name: Verify publishable crate includes LICENSE and README.md
+        run: |
+          files=$(cargo package --list --locked -p unbatch-auth)
+          echo "$files"
+          echo "$files" | grep -qx "LICENSE"
+          echo "$files" | grep -qx "README.md"
+
+  deny:
+    name: Cargo Deny (Licenses & Advisories)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  test-workspace:
+    name: Test Workspace (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux
+            runs_on: ubuntu-latest
+            check_doc: true
+          - label: macos
+            runs_on: macos-latest
+            check_doc: false
+          - label: windows
+            runs_on: windows-latest
+            check_doc: false
+    runs-on: ${{ matrix.runs_on }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - run: cargo test --locked --workspace --all-features
+      - run: cargo test --locked --workspace --doc --all-features
+      - run: cargo test --locked -p unbatch-auth --no-default-features --features "local,cef,axum"
+      - run: cargo test --locked -p unbatch-auth
+      - run: cargo run --locked -p unbatch-auth --example app_integration --all-features
+      - if: matrix.check_doc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --workspace --all-features --no-deps
+
+  test-postgres:
+    name: Test PostgreSQL Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: testuser
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: testdb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - env:
+          TEST_DATABASE_URL: postgres://testuser:testpass@127.0.0.1:5432/testdb
+        run: cargo test --locked -p unbatch-auth --test postgres_store --all-features -- --ignored --nocapture
+
+  miri:
+    name: Miri (Kalkan Worker FFI Harness)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - env:
+          MIRIFLAGS: "-Zmiri-strict-provenance"
+        run: cargo miri test --locked -p unbatch-kalkan-worker --bin unbatch-kalkan-worker

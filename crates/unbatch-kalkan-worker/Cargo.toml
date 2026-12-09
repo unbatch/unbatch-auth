@@ -1,0 +1,24 @@
+[package]
+name = "unbatch-kalkan-worker"
+description = "Isolated Unix-socket worker process wrapping KZ NCA KalkanCrypt (libkalkancryptwr-64.so)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+base64.workspace = true
+roxmltree.workspace = true
+subtle.workspace = true
+libloading = "0.8"
+
+[lints]
+workspace = true

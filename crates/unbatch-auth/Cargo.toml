@@ -1,0 +1,81 @@
+[package]
+name = "unbatch-auth"
+description = "Compact, modular, zero-copyleft Rust authentication, sessions, MFA, SIEM CEF audit, and optional KZ NCA EDS library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/unbatch-auth"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["local", "oidc", "cef"]
+local = ["dep:argon2"]
+totp = ["dep:sha1"]
+oidc = ["dep:reqwest", "dep:jsonwebtoken", "dep:url"]
+ldap = ["dep:ldap3", "dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
+kz = ["dep:reqwest", "dep:roxmltree", "dep:url", "tokio/net", "tokio/io-util"]
+cef = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots", "tokio/net", "tokio/fs", "tokio/io-util"]
+axum = ["dep:axum", "dep:cookie"]
+postgres = ["dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
+test-utils = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing.workspace = true
+base64.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+subtle.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hkdf.workspace = true
+chacha20poly1305.workspace = true
+rand.workspace = true
+uuid.workspace = true
+
+# Optional provider & integration dependencies
+argon2 = { version = "0.5", features = ["std"], optional = true }
+sha1 = { version = "0.10", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"], optional = true }
+jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"], optional = true }
+url = { version = "2", optional = true }
+roxmltree = { workspace = true, optional = true }
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+rustls-pki-types = { version = "1", features = ["std"], optional = true }
+webpki-roots = { version = "1", optional = true }
+axum = { version = "0.8", default-features = false, features = ["json", "query", "tokio"], optional = true }
+cookie = { version = "0.18", optional = true }
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"], optional = true }
+deadpool-postgres = { version = "0.14", optional = true }
+tokio-postgres-rustls = { version = "0.13", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+ring = "0.17"
+
+[lints]
+workspace = true
+
+[[example]]
+name = "app_integration"
+required-features = ["local"]
+
+[[test]]
+name = "security_kz"
+required-features = ["kz", "test-utils"]

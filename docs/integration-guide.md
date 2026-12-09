@@ -1,0 +1,145 @@
+# Integrating `unbatch-auth` into a Host Application
+
+`unbatch-auth` is intentionally product- and country-agnostic: it emits a canonical
+[`Principal`](../crates/unbatch-auth/src/principal.rs) and a stream of [`AuditEvent`](../crates/unbatch-auth/src/audit/mod.rs),
+with **no hardcoded product domain types** and **no hardcoded regional `iin`/`bin` columns** in the core library.
+
+Host applications opt in to regional or domain attributes (such as `iin`, `bin`, `region_code`, or `tenant_id`)
+purely at the application integration layer.
+
+---
+
+## 1. Cargo Dependency Selection
+
+- **Global / cross-platform build (`#![forbid(unsafe_code)]`, zero system C libraries / no OpenSSL):**
+  ```toml
+  [dependencies]
+  unbatch-auth = { version = "0.1", features = ["local", "oidc", "ldap", "totp", "cef", "axum", "postgres"] }
+  ```
+- **Kazakhstan B2G / Enterprise build (adds NCALayer + eGov Mobile QR + OpenNCALayer/KalkanCrypt/NCANode):**
+  ```toml
+  [dependencies]
+  unbatch-auth = { version = "0.1", features = ["local", "oidc", "ldap", "totp", "cef", "kz", "axum", "postgres"] }
+  ```
+
+---
+
+## 2. Optional Application-Side Attributes (`iin` / `bin` / Custom Claims)
+
+Rather than forcing every global `unbatch-auth` consumer to carry regional fields,
+an application that needs `iin`/`bin` opts in via configuration and wraps `Principal` in its own type:
+
+```rust
+use unbatch_auth::Principal;
+
+/// Optional regional identity wrapper inside the host application.
+/// Global deployments simply omit `iin` and `bin` (both `None`).
+#[derive(Debug, Clone)]
+pub struct AppIdentity {
+    pub principal: Principal,
+    pub iin: Option<String>,
+    pub bin: Option<String>,
+}
+
+impl From<Principal> for AppIdentity {
+    fn from(principal: Principal) -> Self {
+        let iin = principal.attribute("iin").map(str::to_owned);
+        let bin = principal.attribute("bin").map(str::to_owned);
+        Self { principal, iin, bin }
+    }
+}
+```
+
+### Opting In Across Providers
+
+1. **OIDC (`OidcProviderConfig`):**
+   ```rust
+   oidc_cfg.attribute_claims.insert("iin".into(), "iin".into());
+   oidc_cfg.attribute_claims.insert("region_code".into(), "region_code".into());
+   ```
+2. **LDAP / Active Directory (`LdapConfig`):**
+   ```rust
+   ldap_cfg.attribute_map.insert("iin".into(), "employeeID".into());
+   ldap_cfg.attribute_map.insert("region_code".into(), "st".into());
+   ```
+3. **KZ NCA EDS (`KzConfig`, when `feature = "kz"` is enabled):**
+   ```rust
+   let kz_cfg = KzConfig::new("my-app", "https://app.example.com")
+       .with_iin_bin_attributes("iin", "bin");
+   ```
+4. **CEF SIEM Audit (`CefFormatter`, PII masking for personal data compliance):**
+   ```rust
+   let cef = CefFormatter::new("my-app", env!("CARGO_PKG_VERSION"))
+       .with_custom_field(CefCustomField::new("iin", 2, "IIN", MaskPolicy::Last4));
+   ```
+
+In PostgreSQL (`PgAuthStore`), `auth_users.attrs_json` is a GIN-indexed `JSONB` column, so
+`UserStore::find_by_attribute("iin", &cert.iin)` executes an indexed `@>` lookup without requiring
+regional columns in the core schema.
+
+---
+
+## 3. Fail-Closed Authorization Mapping: `Principal` -> `AccessScope`
+
+Map `Principal` to your application's `AccessScope` in a pure, fail-closed function:
+by default a user receives an **empty** allowlist (never `unrestricted`).
+
+```rust
+use std::collections::{BTreeMap, BTreeSet};
+use unbatch_auth::Principal;
+
+pub struct AppPolicyConfig {
+    pub admin_groups: BTreeSet<String>,
+    pub group_to_categories: BTreeMap<String, Vec<String>>,
+}
+
+pub struct AccessScope {
+    pub unrestricted: bool,
+    pub allow: BTreeSet<String>,
+}
+
+pub fn map_principal_to_access_scope(
+    principal: &Principal,
+    policy: &AppPolicyConfig,
+) -> AccessScope {
+    if policy.admin_groups.iter().any(|g| principal.has_group(g)) {
+        return AccessScope { unrestricted: true, allow: BTreeSet::new() };
+    }
+    let mut allow = BTreeSet::new();
+    for group in &principal.groups {
+        if let Some(categories) = policy.group_to_categories.get(group) {
+            allow.extend(categories.iter().cloned());
+        }
+    }
+    if let Some(region) = principal.attribute("region_code") {
+        allow.insert(format!("region:{region}"));
+    }
+    AccessScope { unrestricted: false, allow }
+}
+```
+
+See also the runnable example in [`crates/unbatch-auth/examples/app_integration.rs`](../crates/unbatch-auth/examples/app_integration.rs).
+
+---
+
+## 4. Step-Up Authentication Policy
+
+For privileged actions (admin operations, SSH/RDP/DB elevation, high-value approvals), enforce a
+recency gate over `Principal::amr` / `Principal::amr_verified_at` and use `AuthService::step_up_totp`
+or `AuthService::step_up_kz_ncalayer` to elevate an existing session atomically:
+
+```rust
+use unbatch_auth::{Amr, AuthError, Principal};
+
+pub fn require_step_up_auth(principal: &Principal, now_unix: i64) -> Result<(), AuthError> {
+    const MAX_STEP_UP_AGE_SECS: i64 = 15 * 60;
+    let strong = principal.has_recent_amr(Amr::Otp, now_unix, MAX_STEP_UP_AGE_SECS)
+        || principal.has_recent_amr(Amr::KzEdsNcalayer, now_unix, MAX_STEP_UP_AGE_SECS)
+        || principal.has_recent_amr(Amr::KzEdsEgovQr, now_unix, MAX_STEP_UP_AGE_SECS);
+    if strong {
+        Ok(())
+    } else {
+        Err(AuthError::Forbidden("recent MFA or KZ EDS step-up authentication required".into()))
+    }
+}
+```

@@ -1,0 +1,203 @@
+#![cfg(feature = "postgres")]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use unbatch_auth::audit::{AuditEvent, AuditEventType, AuditOutcome, AuditSink};
+use unbatch_auth::postgres::{INIT_MIGRATION_SQL, PgAuthStore};
+use unbatch_auth::{
+    Amr, AuthError, AuthMethod, ChallengeStore, Principal, SessionRecord, SessionStore, UserRecord, UserStore,
+};
+
+#[test]
+fn migration_sql_is_product_and_country_agnostic() {
+    assert!(INIT_MIGRATION_SQL.contains("CREATE TABLE IF NOT EXISTS auth_users"));
+    assert!(INIT_MIGRATION_SQL.contains("CREATE TABLE IF NOT EXISTS auth_sessions"));
+    assert!(INIT_MIGRATION_SQL.contains("CREATE TABLE IF NOT EXISTS auth_challenges"));
+    assert!(INIT_MIGRATION_SQL.contains("CREATE TABLE IF NOT EXISTS auth_audit_log"));
+    assert!(INIT_MIGRATION_SQL.contains("attrs_json"));
+    assert!(INIT_MIGRATION_SQL.contains("USING GIN (attrs_json)"));
+    assert!(INIT_MIGRATION_SQL.contains("idx_auth_users_username_lower"));
+    assert!(INIT_MIGRATION_SQL.contains("session_attrs_json"));
+    assert!(!INIT_MIGRATION_SQL.contains("mfa_pending"));
+
+    // Core schema MUST NOT hardcode Kazakhstan-specific columns (`iin`, `bin`, `actor_iin`).
+    let sql_without_comments: String =
+        INIT_MIGRATION_SQL.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
+    assert!(!sql_without_comments.contains("actor_iin"));
+    assert!(!sql_without_comments.contains("iin "));
+    assert!(!sql_without_comments.contains("bin "));
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL instance via TEST_DATABASE_URL"]
+async fn live_postgres_store_roundtrip_and_atomic_challenge_consume() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("set TEST_DATABASE_URL to run live PG tests");
+    let store = PgAuthStore::connect(&url, false, None, 4).unwrap();
+    // Idempotent migrations must succeed repeatedly.
+    store.run_migrations().await.unwrap();
+    store.run_migrations().await.unwrap();
+
+    let uid = format!("test-{}", uuid::Uuid::new_v4());
+    let unique_tenant = format!("acme-{}", uuid::Uuid::new_v4());
+    let username = format!("User_{uid}");
+    let mut user = UserRecord::new(uid.clone(), username.clone(), 1_700_000_000);
+    user.attributes.insert("tenant_id".into(), unique_tenant.clone());
+    user.attributes.insert("managed_k".into(), "old".into());
+    store.create_user(user.clone()).await.unwrap();
+
+    // Case-insensitive username lookup AND unique LOWER(username) index enforcement.
+    let found_lower = store.find_by_username(&username.to_lowercase()).await.unwrap();
+    assert_eq!(found_lower.as_ref().map(|u| u.id.as_str()), Some(uid.as_str()));
+    let found_upper = store.find_by_username(&username.to_uppercase()).await.unwrap();
+    assert_eq!(found_upper.as_ref().map(|u| u.id.as_str()), Some(uid.as_str()));
+
+    let dup_case_user = UserRecord::new(format!("dup-{uid}"), username.to_uppercase(), 1_700_000_000);
+    assert!(
+        matches!(store.create_user(dup_case_user).await, Err(AuthError::Storage { .. })),
+        "idx_auth_users_username_lower must reject duplicate-case username"
+    );
+
+    let by_attr = store.find_by_attribute("tenant_id", &unique_tenant).await.unwrap();
+    assert!(by_attr.is_some());
+
+    // Missing-user updates/mutations must fail closed with Storage error (matching MemoryAuthStore).
+    let missing_id = format!("missing-{}", uuid::Uuid::new_v4());
+    let missing_rec = UserRecord::new(missing_id.clone(), format!("m_{missing_id}"), 1_700_000_000);
+    assert!(matches!(store.update_user(missing_rec).await, Err(AuthError::Storage { .. })));
+    assert!(matches!(store.update_password_hash(&missing_id, "hash".into()).await, Err(AuthError::Storage { .. })));
+    assert!(matches!(store.set_totp_secret(&missing_id, "enc".into()).await, Err(AuthError::Storage { .. })));
+    assert!(matches!(store.enable_totp(&missing_id, true).await, Err(AuthError::Storage { .. })));
+    assert!(matches!(
+        store.replace_recovery_hashes(&missing_id, vec!["h1".into()]).await,
+        Err(AuthError::Storage { .. })
+    ));
+    assert!(matches!(store.consume_recovery_hash(&missing_id, "h1").await, Err(AuthError::Storage { .. })));
+    assert!(matches!(store.set_user_disabled(&missing_id, true).await, Err(AuthError::Storage { .. })));
+
+    // Atomic commit_totp_enrollment + replay + recovery hash consume + narrow admin mutations.
+    store.commit_totp_enrollment(&uid, "enc-blob".into(), vec!["rec-1".into(), "rec-2".into()], 100).await.unwrap();
+    assert!(!store.update_totp_last_step(&uid, 100).await.unwrap());
+    assert!(store.update_totp_last_step(&uid, 101).await.unwrap());
+    assert!(!store.consume_recovery_hash(&uid, "wrong-hash").await.unwrap());
+    assert!(store.consume_recovery_hash(&uid, "rec-1").await.unwrap());
+    assert!(!store.consume_recovery_hash(&uid, "rec-1").await.unwrap());
+
+    store.set_user_disabled(&uid, true).await.unwrap();
+    assert!(store.find_by_id(&uid).await.unwrap().unwrap().disabled);
+    store.set_user_disabled(&uid, false).await.unwrap();
+    assert!(!store.find_by_id(&uid).await.unwrap().unwrap().disabled);
+
+    // Lockout tracking & reset.
+    let (c1, l1) = store.record_login_failure(&uid, 1_700_000_010, 2, 300).await.unwrap();
+    assert_eq!((c1, l1), (1, None));
+    let (c2, l2) = store.record_login_failure(&uid, 1_700_000_020, 2, 300).await.unwrap();
+    assert_eq!((c2, l2), (2, Some(1_700_000_320)));
+    store.reset_login_failures(&uid).await.unwrap();
+    let after_reset = store.find_by_id(&uid).await.unwrap().unwrap();
+    assert_eq!(after_reset.failed_attempts, 0);
+    assert_eq!(after_reset.locked_until, None);
+
+    // sync_external_profile prunes managed keys while preserving unmanaged attributes.
+    let synced = store
+        .sync_external_profile(
+            &uid,
+            Some("Updated Name".into()),
+            Some("u@example.com".into()),
+            BTreeSet::from(["analysts".into()]),
+            &["managed_k".into()],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(synced.attributes.get("tenant_id").map(String::as_str), Some(unique_tenant.as_str()));
+    assert!(!synced.attributes.contains_key("managed_k"));
+
+    // Atomic challenge consume + typed status CAS + increment_challenge_attempts (including missing-challenge rollback).
+    let cid = format!("ch-{}", uuid::Uuid::new_v4());
+    let exp = unbatch_auth::crypto::now_unix_secs() + 60;
+    store.put_challenge(&cid, "test_kind", "pending", serde_json::json!({"ok": true}), exp).await.unwrap();
+    assert!(
+        store
+            .transition_challenge_status(&cid, "test_kind", "pending", "verified", serde_json::json!({"ok": true}))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .transition_challenge_status(&cid, "test_kind", "pending", "verified", serde_json::json!({"ok": true}))
+            .await
+            .unwrap()
+    );
+    assert!(store.consume_challenge_once(&cid, "test_kind").await.unwrap().is_some());
+    assert!(store.consume_challenge_once(&cid, "test_kind").await.unwrap().is_none());
+
+    assert!(store.increment_challenge_attempts("nonexistent-ch", "mfa", 3).await.unwrap().is_none());
+    let mfa_cid = format!("mfa-{}", uuid::Uuid::new_v4());
+    store.put_challenge(&mfa_cid, "mfa", "pending", serde_json::json!({"user_id": uid}), exp).await.unwrap();
+    let (_, n1) = store.increment_challenge_attempts(&mfa_cid, "mfa", 2).await.unwrap().unwrap();
+    assert_eq!(n1, 1);
+    let (_, n2) = store.increment_challenge_attempts(&mfa_cid, "mfa", 2).await.unwrap().unwrap();
+    assert_eq!(n2, 2);
+    // Exhausted challenge was deleted inside the transaction.
+    assert!(store.get_challenge(&mfa_cid, "mfa").await.unwrap().is_none());
+
+    // Active session touch_session MUST update principal_json.expires_at, persist session_attributes,
+    // and revoke_active_user_session MUST atomically enforce user_id + active window.
+    let sid = format!("sess-{}", uuid::Uuid::new_v4());
+    let tok_hash = format!("hash-{}", uuid::Uuid::new_v4());
+    let principal = Principal::new(
+        uid.clone(),
+        uid.clone(),
+        username.clone(),
+        AuthMethod::Local,
+        vec![Amr::Pwd],
+        sid.clone(),
+        1_700_000_000,
+        1_700_001_800,
+    );
+    let mut srec = SessionRecord::new(
+        sid.clone(),
+        tok_hash.clone(),
+        uid.clone(),
+        principal,
+        1_700_000_000,
+        1_700_001_800,
+        1_700_005_000,
+    );
+    srec.session_attributes.insert("bin".into(), "240540001234".into());
+    store.create_session(srec).await.unwrap();
+
+    // Slide idle_expires_at within absolute cap -> principal_snapshot.expires_at tracks idle_expires_at.
+    assert!(store.touch_session(&sid, 1_700_001_000, 1_700_002_800).await.unwrap());
+    let touched1 = store.find_by_token_hash(&tok_hash).await.unwrap().unwrap();
+    assert_eq!(touched1.last_seen_at, 1_700_001_000);
+    assert_eq!(touched1.idle_expires_at, 1_700_002_800);
+    assert_eq!(touched1.principal_snapshot.expires_at, 1_700_002_800);
+    assert_eq!(touched1.session_attributes.get("bin").map(String::as_str), Some("240540001234"));
+
+    // Slide idle_expires_at BEYOND absolute_expires_at -> principal_snapshot.expires_at MUST clamp to absolute_expires_at!
+    assert!(store.touch_session(&sid, 1_700_002_500, 1_700_009_999).await.unwrap());
+    let touched2 = store.find_by_token_hash(&tok_hash).await.unwrap().unwrap();
+    assert_eq!(touched2.idle_expires_at, 1_700_009_999);
+    assert_eq!(touched2.principal_snapshot.expires_at, 1_700_005_000);
+
+    // Wrong user_id or expired timestamp must fail revoke_active_user_session; valid active owner succeeds once.
+    assert!(!store.revoke_active_user_session(&sid, "wrong-user", 1_700_003_000).await.unwrap());
+    assert!(!store.revoke_active_user_session(&sid, &uid, 1_700_006_000).await.unwrap());
+    assert!(store.revoke_active_user_session(&sid, &uid, 1_700_003_000).await.unwrap());
+    assert!(!store.revoke_active_user_session(&sid, &uid, 1_700_003_001).await.unwrap());
+
+    // Revoked sessions must NOT be mutated by touch_session (`AND revoked_at IS NULL`).
+    assert!(!store.touch_session(&sid, 1_700_003_500, 1_700_004_900).await.unwrap());
+    let loaded = store.find_by_token_hash(&tok_hash).await.unwrap().unwrap();
+    assert_eq!(loaded.revoked_at, Some(1_700_003_000));
+    assert_eq!(loaded.last_seen_at, 1_700_002_500);
+    assert_eq!(loaded.idle_expires_at, 1_700_009_999);
+
+    // Durable audit sink insert roundtrip.
+    let ev = AuditEvent::new(AuditEventType::AuthLoginOk, AuditOutcome::Success)
+        .with_actor(Some(uid), Some(username))
+        .with_method(AuthMethod::Local);
+    store.emit(ev).await.unwrap();
+}

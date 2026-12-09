@@ -1,0 +1,2378 @@
+#![forbid(unsafe_code)]
+
+//! `unbatch-auth` — compact, modular, zero-copyleft Rust authentication, session management,
+//! MFA (TOTP + recovery codes), SIEM CEF/Syslog audit, OIDC, LDAP/AD, and optional
+//! Kazakhstan NCA EDS (`feature = "kz"`) library.
+//!
+//! # Global, Product-Agnostic Core
+//!
+//! `Principal`, `UserRecord`, `AuditEvent`, and the PostgreSQL schema contain **no**
+//! country-specific or product-specific columns. Products attach optional attributes
+//! (such as `tenant_id`, `department`, `region_code`, or regional identifiers like
+//! `iin`/`bin`) via `Principal::attributes` and `UserStore::find_by_attribute`.
+//!
+//! # Examples
+//!
+//! ```
+//! # #[cfg(feature = "local")]
+//! # {
+//! use unbatch_auth::crypto::now_unix_secs;
+//! use unbatch_auth::providers::local::hash_password;
+//! use unbatch_auth::{AuthConfig, AuthService, RequestContext, SecretString, UserRecord, UserStore};
+//!
+//! # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+//! let (svc, store, _audit) = AuthService::in_memory(AuthConfig::default());
+//! let mut user = UserRecord::new("u-1", "alice", now_unix_secs());
+//! user.password_hash = Some(hash_password(SecretString::new("CorrectHorse!2026")).await.unwrap());
+//! store.create_user(user).await.unwrap();
+//!
+//! let ctx = RequestContext::new(Some("127.0.0.1".into()), None);
+//! let issued = svc.login_local("alice", SecretString::new("CorrectHorse!2026"), &ctx).await.unwrap();
+//! let principal = svc.authenticate_session_token(issued.token.expose()).await.unwrap();
+//! assert_eq!(principal.username, "alice");
+//! # });
+//! # }
+//! ```
+
+pub mod audit;
+pub mod crypto;
+pub mod error;
+pub mod principal;
+pub mod providers;
+pub mod rate_limit;
+pub mod store;
+
+#[cfg(any(feature = "oidc", feature = "ldap", feature = "cef", feature = "kz", feature = "postgres"))]
+pub(crate) mod tls;
+
+#[cfg(feature = "postgres")]
+pub mod postgres;
+
+#[cfg(feature = "axum")]
+pub mod http_axum;
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub use crate::audit::{
+    AuditDispatcher, AuditEvent, AuditEventType, AuditOutcome, AuditSink, MemoryAuditSink, NoopAuditSink,
+};
+pub use crate::crypto::{MasterKey, generate_opaque_token, sha256_hex};
+pub use crate::error::{AuthError, ProblemDetails, PublicErrorCode};
+pub use crate::principal::{
+    Amr, AuthMethod, IssuedSession, Principal, RequestContext, SecretString, SessionRecord, UserRecord,
+};
+pub use crate::rate_limit::{RateLimitConfig, RateLimiter};
+pub use crate::store::{ChallengeRecord, ChallengeStore, MemoryAuthStore, SessionStore, UserStore};
+
+#[cfg(feature = "kz")]
+pub use crate::error::KzRejectCode;
+
+#[cfg(feature = "totp")]
+const MFA_CHALLENGE_KIND: &str = "mfa_totp_pending";
+#[cfg(feature = "totp")]
+const TOTP_ENROLL_CHALLENGE_KIND: &str = "totp_enrollment_pending";
+#[cfg(all(feature = "totp", any(feature = "local", feature = "ldap", feature = "oidc")))]
+const DEFAULT_MFA_CHALLENGE_TTL_SECS: i64 = 300;
+#[cfg(feature = "totp")]
+const DEFAULT_TOTP_ENROLL_TTL_SECS: i64 = 600;
+#[cfg(feature = "totp")]
+const MAX_MFA_ATTEMPTS_PER_CHALLENGE: u32 = 5;
+const MAX_TOUCH_COALESCE_ENTRIES: usize = 10_000;
+
+/// Normalizes an HTTP mount prefix (`""`, `"/"`, `"//auth/"`, `"auth"`) to `""` (root mount) or `"/auth"`.
+#[cfg(any(feature = "axum", feature = "kz"))]
+pub(crate) fn normalize_mount_prefix(prefix: &str) -> String {
+    let trimmed = prefix.trim().trim_matches('/');
+    if trimmed.is_empty() { String::new() } else { format!("/{trimmed}") }
+}
+
+/// Session cookie `SameSite` policy.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CookieSameSite {
+    #[default]
+    Lax,
+    Strict,
+}
+
+impl fmt::Display for CookieSameSite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lax => f.write_str("Lax"),
+            Self::Strict => f.write_str("Strict"),
+        }
+    }
+}
+
+/// Session timeout and cookie configuration.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionConfig {
+    /// Sliding idle timeout in seconds (default 30 min = 1800s; B2B apps may use 8h = 28800s).
+    pub idle_timeout_secs: i64,
+    /// Hard maximum session lifetime in seconds (default 12h = 43200s).
+    pub absolute_timeout_secs: i64,
+    /// Minimum interval in seconds between database `touch_session` updates (default 30s).
+    /// Prevents PostgreSQL row-lock storms under parallel browser API requests.
+    pub touch_interval_secs: i64,
+    /// Cookie name (default `"unbatch_sid"`, products can set e.g. `"app_sid"`).
+    pub cookie_name: String,
+    /// Set `Secure` cookie flag (default `true`; disable ONLY explicitly for localhost HTTP dev).
+    pub cookie_secure: bool,
+    /// Cookie `SameSite` attribute (default `Lax`; set `Strict` for high-security deployments without cross-site GET landings).
+    pub cookie_same_site: CookieSameSite,
+    /// Cookie path (default `"/"`).
+    pub cookie_path: String,
+    /// Optional cookie domain.
+    pub cookie_domain: Option<String>,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout_secs: 1_800,
+            absolute_timeout_secs: 43_200,
+            touch_interval_secs: 30,
+            cookie_name: "unbatch_sid".to_owned(),
+            cookie_secure: true,
+            cookie_same_site: CookieSameSite::Lax,
+            cookie_path: "/".to_owned(),
+            cookie_domain: None,
+        }
+    }
+}
+
+impl SessionConfig {
+    #[must_use]
+    pub fn with_cookie_name(mut self, name: impl Into<String>) -> Self {
+        self.cookie_name = name.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_cookie_secure(mut self, secure: bool) -> Self {
+        self.cookie_secure = secure;
+        self
+    }
+
+    #[must_use]
+    pub fn with_cookie_same_site(mut self, same_site: CookieSameSite) -> Self {
+        self.cookie_same_site = same_site;
+        self
+    }
+
+    #[must_use]
+    pub fn with_timeouts(mut self, idle_timeout_secs: i64, absolute_timeout_secs: i64) -> Self {
+        self.idle_timeout_secs = idle_timeout_secs;
+        self.absolute_timeout_secs = absolute_timeout_secs;
+        self
+    }
+
+    #[must_use]
+    pub fn with_touch_interval_secs(mut self, touch_interval_secs: i64) -> Self {
+        self.touch_interval_secs = touch_interval_secs;
+        self
+    }
+}
+
+/// Top-level configuration for [`AuthService`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthConfig {
+    pub session: SessionConfig,
+    pub rate_limit: RateLimitConfig,
+    /// Issuer name embedded in TOTP `otpauth://` provisioning URIs.
+    pub totp_issuer: String,
+    /// When both LDAP and local password auth are configured, try LDAP first and fall back to local on miss.
+    pub ldap_fallback_to_local: bool,
+    /// Require durable audit emission (errors bubble up and revoke newly issued sessions if the primary audit sink fails).
+    pub require_durable_audit: bool,
+    /// Opt-in: enforce local TOTP MFA on OIDC logins when the bound `UserRecord` has `totp_enabled == true`
+    /// (default `false`, since enterprise OIDC IdPs typically enforce MFA upstream; `disabled` and `locked_until`
+    /// are ALWAYS enforced on OIDC logins regardless of this setting).
+    pub enforce_local_mfa_for_oidc: bool,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            session: SessionConfig::default(),
+            rate_limit: RateLimitConfig::default(),
+            totp_issuer: "Unbatch".to_owned(),
+            ldap_fallback_to_local: true,
+            require_durable_audit: false,
+            enforce_local_mfa_for_oidc: false,
+        }
+    }
+}
+
+impl AuthConfig {
+    #[must_use]
+    pub fn with_session(mut self, session: SessionConfig) -> Self {
+        self.session = session;
+        self
+    }
+
+    #[must_use]
+    pub fn with_rate_limit(mut self, rate_limit: RateLimitConfig) -> Self {
+        self.rate_limit = rate_limit;
+        self
+    }
+
+    #[must_use]
+    pub fn with_require_durable_audit(mut self, required: bool) -> Self {
+        self.require_durable_audit = required;
+        self
+    }
+
+    #[must_use]
+    pub fn with_enforce_local_mfa_for_oidc(mut self, enforce: bool) -> Self {
+        self.enforce_local_mfa_for_oidc = enforce;
+        self
+    }
+
+    /// Validates configuration invariants before constructing [`AuthService`].
+    pub fn validate(&self) -> Result<(), AuthError> {
+        if self.session.idle_timeout_secs < 1 {
+            return Err(AuthError::config("session.idle_timeout_secs must be >= 1"));
+        }
+        if self.session.absolute_timeout_secs < 1 {
+            return Err(AuthError::config("session.absolute_timeout_secs must be >= 1"));
+        }
+        if self.session.idle_timeout_secs > self.session.absolute_timeout_secs {
+            return Err(AuthError::config("session.idle_timeout_secs cannot exceed session.absolute_timeout_secs"));
+        }
+        if self.session.touch_interval_secs < 0 {
+            return Err(AuthError::config("session.touch_interval_secs must be >= 0"));
+        }
+        if self.session.cookie_name.trim().is_empty()
+            || self.session.cookie_name.chars().any(|c| c.is_control() || c == ';')
+        {
+            return Err(AuthError::config(
+                "session.cookie_name cannot be empty or contain control/semicolon characters",
+            ));
+        }
+        if self.session.cookie_path.trim().is_empty()
+            || self.session.cookie_path.chars().any(|c| c.is_control() || c == ';')
+        {
+            return Err(AuthError::config(
+                "session.cookie_path cannot be empty or contain control/semicolon characters",
+            ));
+        }
+        if let Some(domain) = &self.session.cookie_domain
+            && (domain.trim().is_empty() || domain.chars().any(|c| c.is_control() || c == ';'))
+        {
+            return Err(AuthError::config(
+                "session.cookie_domain cannot be empty or contain control/semicolon characters",
+            ));
+        }
+        if self.rate_limit.window_secs < 1 {
+            return Err(AuthError::config("rate_limit.window_secs must be >= 1"));
+        }
+        if self.rate_limit.polling_window_secs < 1 {
+            return Err(AuthError::config("rate_limit.polling_window_secs must be >= 1"));
+        }
+        if self.rate_limit.lockout_secs < 1 {
+            return Err(AuthError::config("rate_limit.lockout_secs must be >= 1"));
+        }
+        if self.totp_issuer.trim().is_empty() {
+            return Err(AuthError::config("totp_issuer cannot be empty"));
+        }
+        Ok(())
+    }
+}
+
+/// Summary of active authentication methods exposed to client UIs (`GET /auth/providers`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveProvidersInfo {
+    pub local: bool,
+    pub ldap: bool,
+    pub totp: bool,
+    pub oidc: Vec<String>,
+    pub kz_ncalayer: bool,
+    pub kz_egov_qr: bool,
+}
+
+#[cfg(feature = "totp")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingMfaChallenge {
+    user_id: String,
+    auth_method: AuthMethod,
+    initial_amr: Vec<Amr>,
+}
+
+#[cfg(feature = "totp")]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingTotpEnrollment {
+    user_id: String,
+    encrypted_secret: String,
+    recovery_hashes: Vec<String>,
+}
+
+/// Central authentication, session, MFA, and audit orchestrator.
+pub struct AuthService {
+    config: AuthConfig,
+    users: Arc<dyn UserStore>,
+    sessions: Arc<dyn SessionStore>,
+    challenges: Arc<dyn ChallengeStore>,
+    audit: Arc<dyn AuditSink>,
+    ip_limiter: RateLimiter,
+    polling_limiter: RateLimiter,
+    recent_touches: Mutex<HashMap<String, i64>>,
+    master_key: Option<MasterKey>,
+    #[cfg(feature = "local")]
+    local_enabled: bool,
+    #[cfg(feature = "oidc")]
+    oidc_providers: BTreeMap<String, Arc<providers::oidc::OidcProvider>>,
+    #[cfg(feature = "ldap")]
+    ldap_provider: Option<Arc<providers::ldap::LdapProvider>>,
+    #[cfg(feature = "kz")]
+    kz_backend: Option<(providers::kz::KzConfig, Arc<dyn providers::kz::KzEdsVerifier>)>,
+}
+
+impl fmt::Debug for AuthService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthService")
+            .field("config", &self.config)
+            .field("has_master_key", &self.master_key.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuthService {
+    /// Validates `config` and constructs a new `AuthService` backed by the provided stores and audit sink.
+    pub fn try_new(
+        config: AuthConfig,
+        users: Arc<dyn UserStore>,
+        sessions: Arc<dyn SessionStore>,
+        challenges: Arc<dyn ChallengeStore>,
+        audit: Arc<dyn AuditSink>,
+    ) -> Result<Self, AuthError> {
+        config.validate()?;
+        Ok(Self::new(config, users, sessions, challenges, audit))
+    }
+
+    /// Creates a new `AuthService` backed by the provided stores and audit sink.
+    ///
+    /// Prefer [`Self::try_new`] in production startup paths to fail fast on invalid config.
+    #[must_use]
+    pub fn new(
+        config: AuthConfig,
+        users: Arc<dyn UserStore>,
+        sessions: Arc<dyn SessionStore>,
+        challenges: Arc<dyn ChallengeStore>,
+        audit: Arc<dyn AuditSink>,
+    ) -> Self {
+        let ip_limiter = RateLimiter::new(config.rate_limit.max_attempts_per_ip, config.rate_limit.window_secs);
+        let polling_limiter =
+            RateLimiter::new(config.rate_limit.max_polling_per_ip, config.rate_limit.polling_window_secs);
+        Self {
+            config,
+            users,
+            sessions,
+            challenges,
+            audit,
+            ip_limiter,
+            polling_limiter,
+            recent_touches: Mutex::new(HashMap::new()),
+            master_key: None,
+            #[cfg(feature = "local")]
+            local_enabled: true,
+            #[cfg(feature = "oidc")]
+            oidc_providers: BTreeMap::new(),
+            #[cfg(feature = "ldap")]
+            ldap_provider: None,
+            #[cfg(feature = "kz")]
+            kz_backend: None,
+        }
+    }
+
+    /// Convenience constructor using a shared [`MemoryAuthStore`] and [`MemoryAuditSink`].
+    #[must_use]
+    pub fn in_memory(config: AuthConfig) -> (Self, Arc<MemoryAuthStore>, Arc<MemoryAuditSink>) {
+        let store = Arc::new(MemoryAuthStore::new());
+        let audit = Arc::new(MemoryAuditSink::new());
+        let svc = Self::new(
+            config,
+            Arc::clone(&store) as Arc<dyn UserStore>,
+            Arc::clone(&store) as Arc<dyn SessionStore>,
+            Arc::clone(&store) as Arc<dyn ChallengeStore>,
+            Arc::clone(&audit) as Arc<dyn AuditSink>,
+        );
+        (svc, store, audit)
+    }
+
+    /// Configures the 256-bit [`MasterKey`] required for encrypting TOTP secrets at rest.
+    #[must_use]
+    pub fn with_master_key(mut self, key: MasterKey) -> Self {
+        self.master_key = Some(key);
+        self
+    }
+
+    #[cfg(feature = "local")]
+    #[must_use]
+    pub fn with_local_enabled(mut self, enabled: bool) -> Self {
+        self.local_enabled = enabled;
+        self
+    }
+
+    #[cfg(feature = "oidc")]
+    #[must_use]
+    pub fn with_oidc_provider(mut self, provider: providers::oidc::OidcProvider) -> Self {
+        let name = provider.config().name.clone();
+        self.oidc_providers.insert(name, Arc::new(provider));
+        self
+    }
+
+    #[cfg(feature = "ldap")]
+    #[must_use]
+    pub fn with_ldap_provider(mut self, provider: providers::ldap::LdapProvider) -> Self {
+        self.ldap_provider = Some(Arc::new(provider));
+        self
+    }
+
+    #[cfg(feature = "kz")]
+    #[must_use]
+    pub fn with_kz_eds(
+        mut self,
+        config: providers::kz::KzConfig,
+        verifier: Arc<dyn providers::kz::KzEdsVerifier>,
+    ) -> Self {
+        self.kz_backend = Some((config, verifier));
+        self
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &AuthConfig {
+        &self.config
+    }
+
+    #[must_use]
+    pub fn users(&self) -> &Arc<dyn UserStore> {
+        &self.users
+    }
+
+    #[must_use]
+    pub fn sessions(&self) -> &Arc<dyn SessionStore> {
+        &self.sessions
+    }
+
+    #[must_use]
+    pub fn challenges(&self) -> &Arc<dyn ChallengeStore> {
+        &self.challenges
+    }
+
+    #[must_use]
+    pub fn audit(&self) -> &Arc<dyn AuditSink> {
+        &self.audit
+    }
+
+    /// Purges expired/revoked sessions and expired challenges from the underlying stores.
+    /// Returns `(sessions_purged, challenges_purged)`.
+    pub async fn purge_expired(&self) -> Result<(u64, u64), AuthError> {
+        let now = crypto::now_unix_secs();
+        let sessions = self.sessions.purge_expired(now).await?;
+        let challenges = self.challenges.purge_expired(now).await?;
+        if let Ok(mut guard) = self.recent_touches.lock() {
+            let cutoff = now.saturating_sub(self.config.session.touch_interval_secs.max(1));
+            guard.retain(|_, &mut ts| ts > cutoff);
+        }
+        Ok((sessions, challenges))
+    }
+
+    /// Returns metadata describing which authentication methods are active on this instance.
+    #[must_use]
+    pub fn active_providers(&self) -> ActiveProvidersInfo {
+        #[cfg(feature = "local")]
+        let local = self.local_enabled;
+        #[cfg(not(feature = "local"))]
+        let local = false;
+
+        #[cfg(feature = "ldap")]
+        let ldap = self.ldap_provider.is_some();
+        #[cfg(not(feature = "ldap"))]
+        let ldap = false;
+
+        #[cfg(feature = "totp")]
+        let totp = self.master_key.is_some();
+        #[cfg(not(feature = "totp"))]
+        let totp = false;
+
+        #[cfg(feature = "oidc")]
+        let oidc: Vec<String> = self.oidc_providers.keys().cloned().collect();
+        #[cfg(not(feature = "oidc"))]
+        let oidc = Vec::new();
+
+        #[cfg(feature = "kz")]
+        let (kz_ncalayer, kz_egov_qr) =
+            self.kz_backend.as_ref().map_or((false, false), |(cfg, _)| (cfg.enable_ncalayer, cfg.enable_egov_qr));
+        #[cfg(not(feature = "kz"))]
+        let (kz_ncalayer, kz_egov_qr) = (false, false);
+
+        ActiveProvidersInfo { local, ldap, totp, oidc, kz_ncalayer, kz_egov_qr }
+    }
+
+    /// Emits an audit event, failing closed when `require_durable_audit == true`.
+    pub async fn emit_audit_event(&self, event: AuditEvent) -> Result<(), AuthError> {
+        self.emit_audit(event).await
+    }
+
+    async fn emit_audit(&self, event: AuditEvent) -> Result<(), AuthError> {
+        if let Err(err) = self.audit.emit(event).await {
+            if self.config.require_durable_audit {
+                return Err(err);
+            }
+            tracing::warn!(error = %err, "audit sink emission failed");
+        }
+        Ok(())
+    }
+
+    /// Emits an audit event for a newly created session, revoking the orphaned session if
+    /// `require_durable_audit == true` and durable emission fails.
+    async fn emit_audit_or_revoke_session(&self, event: AuditEvent, session_id: &str) -> Result<(), AuthError> {
+        if let Err(err) = self.emit_audit(event).await {
+            let _ = self.sessions.revoke_session(session_id, crypto::now_unix_secs()).await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Enforces per-IP sliding-window rate limiting for authentication attempts (`ctx.ip_addr` at `now`).
+    pub fn check_ip_rate_limit(&self, ctx: &RequestContext, now: i64) -> Result<(), AuthError> {
+        if let Some(ip) = ctx.ip_addr.as_deref()
+            && !ip.is_empty()
+        {
+            self.ip_limiter.check_and_record(ip, now)?;
+        }
+        Ok(())
+    }
+
+    /// Enforces the dedicated higher-budget per-IP rate limiter for read/polling endpoints
+    /// (e.g., eGov Mobile QR status/meta/data polling) without exhausting login attempts.
+    pub fn check_polling_rate_limit(&self, ctx: &RequestContext, now: i64) -> Result<(), AuthError> {
+        if let Some(ip) = ctx.ip_addr.as_deref()
+            && !ip.is_empty()
+        {
+            self.polling_limiter.check_and_record(ip, now)?;
+        }
+        Ok(())
+    }
+
+    /// Claims a coalesced touch slot when `touch_interval_secs > 0`, ensuring bursty parallel
+    /// requests for the same session issue at most one `touch_session` DB write per interval.
+    fn should_coalesce_touch(&self, session_id: &str, now: i64, interval: i64) -> bool {
+        if interval <= 0 {
+            return true;
+        }
+        let Ok(mut guard) = self.recent_touches.lock() else {
+            return true;
+        };
+        if let Some(&prev) = guard.get(session_id)
+            && now.saturating_sub(prev) < interval
+        {
+            return false;
+        }
+        if guard.len() >= MAX_TOUCH_COALESCE_ENTRIES {
+            let cutoff = now.saturating_sub(interval);
+            guard.retain(|_, &mut ts| ts > cutoff);
+            if guard.len() >= MAX_TOUCH_COALESCE_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(session_id.to_owned(), now);
+        true
+    }
+
+    fn clear_touch_coalesce(&self, session_id: &str) {
+        if let Ok(mut guard) = self.recent_touches.lock() {
+            guard.remove(session_id);
+        }
+    }
+
+    /// Creates and persists a brand-new opaque session (storing ONLY `SHA-256(token)`).
+    #[tracing::instrument(skip_all, fields(user_id = %user.id, auth_method = %auth_method))]
+    pub async fn issue_session(
+        &self,
+        user: &UserRecord,
+        auth_method: AuthMethod,
+        amr: Vec<Amr>,
+        subject: String,
+        extra_attrs: BTreeMap<String, String>,
+        ctx: &RequestContext,
+    ) -> Result<IssuedSession, AuthError> {
+        let now = crypto::now_unix_secs();
+        let amr_verified_at: BTreeMap<Amr, i64> = amr.iter().copied().map(|a| (a, now)).collect();
+        self.issue_session_with_amr_times(user, auth_method, amr, amr_verified_at, subject, extra_attrs, ctx, now).await
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal session issuance preserving step-up AMR timestamps")]
+    async fn issue_session_with_amr_times(
+        &self,
+        user: &UserRecord,
+        auth_method: AuthMethod,
+        amr: Vec<Amr>,
+        amr_verified_at: BTreeMap<Amr, i64>,
+        subject: String,
+        extra_attrs: BTreeMap<String, String>,
+        ctx: &RequestContext,
+        now: i64,
+    ) -> Result<IssuedSession, AuthError> {
+        let token = generate_opaque_token();
+        let token_hash = sha256_hex(token.expose().as_bytes());
+        let session_id = Uuid::new_v4().to_string();
+        let idle_expires_at = now.saturating_add(self.config.session.idle_timeout_secs);
+        let absolute_expires_at = now.saturating_add(self.config.session.absolute_timeout_secs);
+        let expires_at = idle_expires_at.min(absolute_expires_at);
+
+        let mut attributes = user.attributes.clone();
+        attributes.extend(extra_attrs.clone());
+
+        let principal = Principal {
+            user_id: user.id.clone(),
+            subject,
+            username: user.username.clone(),
+            display_name: user.display_name.clone(),
+            email: user.email.clone(),
+            groups: user.groups.clone(),
+            roles: user.roles.clone(),
+            attributes,
+            auth_method,
+            amr,
+            amr_verified_at,
+            session_id: session_id.clone(),
+            authenticated_at: now,
+            expires_at,
+        };
+
+        let record = SessionRecord {
+            session_id,
+            token_hash,
+            user_id: user.id.clone(),
+            principal_snapshot: principal.clone(),
+            session_attributes: extra_attrs,
+            created_at: now,
+            last_seen_at: now,
+            idle_expires_at,
+            absolute_expires_at,
+            revoked_at: None,
+            ip_addr: ctx.ip_addr.clone(),
+            user_agent: ctx.user_agent.clone(),
+        };
+        self.sessions.create_session(record.clone()).await?;
+
+        Ok(IssuedSession { token, session: record, principal })
+    }
+
+    /// Mandatory atomic session rotation: verifies `!user.disabled`, atomically revokes
+    /// `old_session_id` ONLY if active, unexpired, and owned by `user.id`, issues a fresh
+    /// `session_id` + opaque token, and emits an `AUTH_SESSION_REVOKED` audit event.
+    #[expect(clippy::too_many_arguments, reason = "public session rotation API mirrors issue_session parameters")]
+    #[tracing::instrument(skip_all, fields(old_session_id = %old_session_id, user_id = %user.id))]
+    pub async fn rotate_session(
+        &self,
+        old_session_id: &str,
+        user: &UserRecord,
+        auth_method: AuthMethod,
+        amr: Vec<Amr>,
+        subject: String,
+        extra_attrs: BTreeMap<String, String>,
+        ctx: &RequestContext,
+    ) -> Result<IssuedSession, AuthError> {
+        if user.disabled {
+            return Err(AuthError::Unauthorized);
+        }
+        let now = crypto::now_unix_secs();
+        let revoked = self.sessions.revoke_active_user_session(old_session_id, &user.id, now).await?;
+        if !revoked {
+            return Err(AuthError::Unauthorized);
+        }
+        self.clear_touch_coalesce(old_session_id);
+
+        let issued = self.issue_session(user, auth_method, amr, subject, extra_attrs, ctx).await?;
+        self.emit_audit_or_revoke_session(
+            AuditEvent::new(AuditEventType::AuthSessionRevoked, AuditOutcome::Success)
+                .with_actor(Some(user.id.clone()), Some(user.username.clone()))
+                .with_method(auth_method)
+                .with_session_id(old_session_id)
+                .with_ip(ctx.ip_addr.clone())
+                .with_reason("session_rotated")
+                .with_detail("new_session_id", issued.session.session_id.clone()),
+            &issued.session.session_id,
+        )
+        .await?;
+        Ok(issued)
+    }
+
+    /// Performs in-session step-up TOTP (or recovery code) verification for an already
+    /// authenticated [`Principal`], atomically rotating the session and recording a fresh
+    /// `amr_verified_at` timestamp for [`Amr::Otp`] or [`Amr::RecoveryCode`].
+    #[cfg(feature = "totp")]
+    #[tracing::instrument(skip_all, fields(user_id = %current_principal.user_id, session_id = %current_principal.session_id))]
+    pub async fn step_up_totp(
+        &self,
+        current_principal: &Principal,
+        code: &str,
+        ctx: &RequestContext,
+    ) -> Result<IssuedSession, AuthError> {
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+
+        let master_key = self
+            .master_key
+            .as_ref()
+            .ok_or_else(|| AuthError::config("MasterKey is required for TOTP step-up verification"))?;
+        let user = self.users.find_by_id(&current_principal.user_id).await?.ok_or(AuthError::Unauthorized)?;
+        if user.disabled || !user.totp_enabled {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthMfaFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id), Some(user.username))
+                    .with_method(current_principal.auth_method)
+                    .with_session_id(current_principal.session_id.clone())
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("step_up_account_disabled_or_totp_disabled"),
+            )
+            .await?;
+            return Err(AuthError::Unauthorized);
+        }
+        if let Some(until) = user.locked_until
+            && now < until
+        {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthMfaFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id), Some(user.username))
+                    .with_method(current_principal.auth_method)
+                    .with_session_id(current_principal.session_id.clone())
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("step_up_account_locked"),
+            )
+            .await?;
+            return Err(AuthError::AccountLocked { until_unix: until });
+        }
+
+        enum StepUpFactorCandidate {
+            Totp(i64),
+            Recovery(String),
+        }
+
+        // Validate candidate factor read-only FIRST so an expired/revoked session never burns a
+        // one-time recovery code or advances `totp_last_step`, and a wrong code never revokes the session.
+        let mut candidate: Option<StepUpFactorCandidate> = None;
+        if let Some(enc) = user.totp_secret_enc.as_deref()
+            && let Some(step) =
+                providers::totp::verify_encrypted_totp(master_key, &user.id, enc, code, now, user.totp_last_step)?
+        {
+            candidate = Some(StepUpFactorCandidate::Totp(step));
+        }
+        if candidate.is_none()
+            && let Some(matched_entry) =
+                providers::totp::match_recovery_code_keyed(master_key, code, &user.recovery_hashes)?
+        {
+            candidate = Some(StepUpFactorCandidate::Recovery(matched_entry));
+        }
+
+        let Some(factor) = candidate else {
+            let (_attempts, locked_until) = self
+                .users
+                .record_login_failure(
+                    &user.id,
+                    now,
+                    self.config.rate_limit.max_failed_per_account,
+                    self.config.rate_limit.lockout_secs,
+                )
+                .await?;
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthMfaFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id.clone()), Some(user.username.clone()))
+                    .with_method(current_principal.auth_method)
+                    .with_session_id(current_principal.session_id.clone())
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("step_up_invalid_or_replayed_mfa_code"),
+            )
+            .await?;
+            if let Some(until) = locked_until {
+                self.emit_audit(
+                    AuditEvent::new(AuditEventType::AuthLockout, AuditOutcome::Failure)
+                        .with_actor(Some(user.id), Some(user.username))
+                        .with_method(current_principal.auth_method)
+                        .with_ip(ctx.ip_addr.clone())
+                        .with_reason("max_failed_attempts_exceeded")
+                        .with_detail("locked_until", until.to_string()),
+                )
+                .await?;
+                return Err(AuthError::AccountLocked { until_unix: until });
+            }
+            return Err(AuthError::InvalidCredentials);
+        };
+
+        let revoked = self.sessions.revoke_active_user_session(&current_principal.session_id, &user.id, now).await?;
+        if !revoked {
+            return Err(AuthError::Unauthorized);
+        }
+        self.clear_touch_coalesce(&current_principal.session_id);
+
+        let step_up_amr = match factor {
+            StepUpFactorCandidate::Totp(step) => {
+                if !self.users.update_totp_last_step(&user.id, step).await? {
+                    return Err(AuthError::InvalidCredentials);
+                }
+                Amr::Otp
+            }
+            StepUpFactorCandidate::Recovery(entry) => {
+                if !self.users.consume_recovery_hash(&user.id, &entry).await? {
+                    return Err(AuthError::InvalidCredentials);
+                }
+                Amr::RecoveryCode
+            }
+        };
+
+        if user.failed_attempts > 0 || user.locked_until.is_some() {
+            self.users.reset_login_failures(&user.id).await?;
+        }
+
+        let mut amr = current_principal.amr.clone();
+        if !amr.contains(&step_up_amr) {
+            amr.push(step_up_amr);
+        }
+        let mut amr_verified_at = current_principal.amr_verified_at.clone();
+        amr_verified_at.insert(step_up_amr, now);
+
+        // Preserve ephemeral session-scoped KZ BIN attribute across step-up without leaking
+        // any stale persisted `bin_attribute` from `UserRecord.attributes`.
+        #[cfg(feature = "kz")]
+        let (session_user, extra_attrs) = {
+            let mut su = user.clone();
+            let mut ea = BTreeMap::new();
+            if current_principal.auth_method == AuthMethod::KzEds
+                && let Some((kz_cfg, _)) = &self.kz_backend
+                && let Some(bin_key) = &kz_cfg.bin_attribute
+            {
+                su.attributes.remove(bin_key);
+                if let Some(bin_val) = current_principal.attributes.get(bin_key) {
+                    ea.insert(bin_key.clone(), bin_val.clone());
+                }
+            }
+            (su, ea)
+        };
+        #[cfg(not(feature = "kz"))]
+        let (session_user, extra_attrs) = (user.clone(), BTreeMap::new());
+
+        let issued = self
+            .issue_session_with_amr_times(
+                &session_user,
+                current_principal.auth_method,
+                amr,
+                amr_verified_at,
+                current_principal.subject.clone(),
+                extra_attrs,
+                ctx,
+                now,
+            )
+            .await?;
+
+        self.emit_audit_or_revoke_session(
+            AuditEvent::new(AuditEventType::AuthMfaOk, AuditOutcome::Success)
+                .with_actor(Some(user.id), Some(user.username))
+                .with_method(current_principal.auth_method)
+                .with_session_id(issued.session.session_id.clone())
+                .with_ip(ctx.ip_addr.clone())
+                .with_detail("action", "step_up_totp")
+                .with_detail("mfa_amr", step_up_amr.as_str()),
+            &issued.session.session_id,
+        )
+        .await?;
+        Ok(issued)
+    }
+
+    /// Performs in-session step-up KZ NCA EDS verification via NCALayer for an already
+    /// authenticated [`Principal`], verifying the signed certificate binds to the SAME user,
+    /// atomically rotating the session, and recording a fresh `amr_verified_at` timestamp for
+    /// [`Amr::KzEdsNcalayer`].
+    #[cfg(feature = "kz")]
+    #[tracing::instrument(skip_all, fields(user_id = %current_principal.user_id, session_id = %current_principal.session_id))]
+    pub async fn step_up_kz_ncalayer(
+        &self,
+        current_principal: &Principal,
+        challenge_id: &str,
+        cms_b64: &str,
+        ctx: &RequestContext,
+    ) -> Result<IssuedSession, AuthError> {
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+
+        let (cfg, verifier) =
+            self.kz_backend.as_ref().ok_or_else(|| AuthError::config("KZ EDS provider is not configured"))?;
+        if !cfg.enable_ncalayer {
+            return Err(AuthError::Forbidden("KZ NCALayer login is disabled".into()));
+        }
+
+        let (user, cert, extra_attrs) = providers::kz::ncalayer::verify_ncalayer_cms(
+            cfg,
+            verifier.as_ref(),
+            self.challenges.as_ref(),
+            self.users.as_ref(),
+            self.audit.as_ref(),
+            self.config.require_durable_audit,
+            challenge_id,
+            cms_b64,
+            ctx,
+        )
+        .await?;
+
+        if user.id != current_principal.user_id {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthKzEdsFail, AuditOutcome::Failure)
+                    .with_actor(Some(current_principal.user_id.clone()), Some(current_principal.username.clone()))
+                    .with_method(AuthMethod::KzEds)
+                    .with_session_id(current_principal.session_id.clone())
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_detail("cert_serial", cert.cert_serial)
+                    .with_reason("step_up_certificate_belongs_to_different_user"),
+            )
+            .await?;
+            return Err(AuthError::Forbidden("step-up certificate does not match current authenticated user".into()));
+        }
+
+        let revoked = self.sessions.revoke_active_user_session(&current_principal.session_id, &user.id, now).await?;
+        if !revoked {
+            return Err(AuthError::Unauthorized);
+        }
+        self.clear_touch_coalesce(&current_principal.session_id);
+
+        let mut amr = current_principal.amr.clone();
+        if !amr.contains(&Amr::KzEdsNcalayer) {
+            amr.push(Amr::KzEdsNcalayer);
+        }
+        let mut amr_verified_at = current_principal.amr_verified_at.clone();
+        amr_verified_at.insert(Amr::KzEdsNcalayer, now);
+
+        let issued = self
+            .issue_session_with_amr_times(
+                &user,
+                current_principal.auth_method,
+                amr,
+                amr_verified_at,
+                current_principal.subject.clone(),
+                extra_attrs.clone(),
+                ctx,
+                now,
+            )
+            .await?;
+
+        let mut ev = AuditEvent::new(AuditEventType::AuthKzEdsOk, AuditOutcome::Success)
+            .with_actor(Some(user.id), Some(user.username))
+            .with_method(AuthMethod::KzEds)
+            .with_session_id(issued.session.session_id.clone())
+            .with_ip(ctx.ip_addr.clone())
+            .with_detail("cert_serial", cert.cert_serial)
+            .with_detail("action", "step_up_kz_ncalayer");
+        for (k, v) in extra_attrs {
+            ev = ev.with_actor_attribute(k, v);
+        }
+        self.emit_audit_or_revoke_session(ev, &issued.session.session_id).await?;
+        Ok(issued)
+    }
+
+    /// Authenticates an opaque session token (`SHA-256` lookup), enforces `!user.disabled`,
+    /// refreshes mutable authorization and profile fields (`roles`, `groups`, `display_name`,
+    /// `email`, and `attributes = user.attributes + session.session_attributes`) from `UserStore`,
+    /// checks revocation & idle/absolute expiry, slides the idle timeout window (throttled and
+    /// coalesced by `touch_interval_secs`), and returns [`Principal`].
+    #[tracing::instrument(skip_all)]
+    pub async fn authenticate_session_token(&self, raw_token: &str) -> Result<Principal, AuthError> {
+        if raw_token.trim().is_empty() {
+            return Err(AuthError::Unauthorized);
+        }
+        let token_hash = sha256_hex(raw_token.as_bytes());
+        let Some(mut session) = self.sessions.find_by_token_hash(&token_hash).await? else {
+            return Err(AuthError::Unauthorized);
+        };
+        let now = crypto::now_unix_secs();
+        if !session.is_active_at(now) {
+            return Err(AuthError::Unauthorized);
+        }
+
+        // Verify the bound user still exists and is NOT disabled, and refresh all mutable
+        // authorization/profile attributes immediately from the already-fetched UserRecord.
+        let Some(user) = self.users.find_by_id(&session.user_id).await? else {
+            let _ = self.sessions.revoke_session(&session.session_id, now).await;
+            self.clear_touch_coalesce(&session.session_id);
+            return Err(AuthError::Unauthorized);
+        };
+        if user.disabled {
+            let _ = self.sessions.revoke_session(&session.session_id, now).await;
+            self.clear_touch_coalesce(&session.session_id);
+            return Err(AuthError::Unauthorized);
+        }
+
+        // Always synchronize mutable authorization & profile fields while preserving ephemeral
+        // session-only attributes (e.g. presented KZ certificate BIN) and never leaking a stale
+        // persisted `bin_attribute` from `UserRecord.attributes` onto a personal-cert KZ session.
+        let mut merged_attrs = user.attributes;
+        #[cfg(feature = "kz")]
+        if session.principal_snapshot.auth_method == AuthMethod::KzEds
+            && let Some((kz_cfg, _)) = &self.kz_backend
+            && let Some(bin_key) = &kz_cfg.bin_attribute
+        {
+            merged_attrs.remove(bin_key);
+        }
+        merged_attrs.extend(session.session_attributes.clone());
+        session.principal_snapshot.roles = user.roles;
+        session.principal_snapshot.groups = user.groups;
+        session.principal_snapshot.display_name = user.display_name;
+        session.principal_snapshot.email = user.email;
+        session.principal_snapshot.attributes = merged_attrs;
+
+        // Throttle and coalesce DB touch writes to prevent row-lock contention on parallel API requests,
+        // while still failing closed if `touch_session` reports concurrent revocation/expiry.
+        let interval = self.config.session.touch_interval_secs;
+        let should_touch = (interval <= 0 || now.saturating_sub(session.last_seen_at) >= interval)
+            && self.should_coalesce_touch(&session.session_id, now, interval);
+        if should_touch {
+            let new_idle = now.saturating_add(self.config.session.idle_timeout_secs);
+            match self.sessions.touch_session(&session.session_id, now, new_idle).await {
+                Ok(true) => {
+                    session.idle_expires_at = new_idle;
+                }
+                Ok(false) => {
+                    self.clear_touch_coalesce(&session.session_id);
+                    return Err(AuthError::Unauthorized);
+                }
+                Err(err) => {
+                    self.clear_touch_coalesce(&session.session_id);
+                    return Err(err);
+                }
+            }
+        }
+        // Always reflect the authoritative effective session expiry (min of idle and absolute),
+        // even within `touch_interval_secs` when `principal_snapshot.expires_at` in storage may lag.
+        session.principal_snapshot.expires_at = session.effective_expires_at();
+        Ok(session.principal_snapshot)
+    }
+
+    /// Revokes the session identified by `raw_token` and emits `AUTH_LOGOUT` (strictly once per session).
+    #[tracing::instrument(skip_all)]
+    pub async fn logout(&self, raw_token: &str, ctx: &RequestContext) -> Result<(), AuthError> {
+        let token_hash = sha256_hex(raw_token.as_bytes());
+        if let Some(session) = self.sessions.find_by_token_hash(&token_hash).await? {
+            let now = crypto::now_unix_secs();
+            if self.sessions.revoke_session(&session.session_id, now).await? {
+                self.clear_touch_coalesce(&session.session_id);
+                self.emit_audit(
+                    AuditEvent::new(AuditEventType::AuthLogout, AuditOutcome::Success)
+                        .with_actor(Some(session.user_id), Some(session.principal_snapshot.username))
+                        .with_method(session.principal_snapshot.auth_method)
+                        .with_session_id(session.session_id)
+                        .with_ip(ctx.ip_addr.clone()),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Revokes ALL active sessions for `user_id` and emits `AUTH_SESSION_REVOKED`.
+    #[tracing::instrument(skip_all, fields(user_id = %user_id))]
+    pub async fn logout_all(
+        &self,
+        user_id: &str,
+        username: Option<String>,
+        ctx: &RequestContext,
+    ) -> Result<u64, AuthError> {
+        let now = crypto::now_unix_secs();
+        let revoked = self.sessions.revoke_all_user_sessions(user_id, now).await?;
+        self.emit_audit(
+            AuditEvent::new(AuditEventType::AuthSessionRevoked, AuditOutcome::Success)
+                .with_actor(Some(user_id.to_owned()), username)
+                .with_ip(ctx.ip_addr.clone())
+                .with_detail("revoked_count", revoked.to_string()),
+        )
+        .await?;
+        Ok(revoked)
+    }
+
+    /// Local username/password authentication (Argon2id + constant-work timing defense + lockout + optional 2-step TOTP).
+    #[cfg(feature = "local")]
+    #[tracing::instrument(skip_all)]
+    pub async fn login_local(
+        &self,
+        username: &str,
+        password: SecretString,
+        ctx: &RequestContext,
+    ) -> Result<IssuedSession, AuthError> {
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+        self.login_local_inner(username, password, ctx, now).await
+    }
+
+    #[cfg(feature = "local")]
+    async fn login_local_inner(
+        &self,
+        username: &str,
+        password: SecretString,
+        ctx: &RequestContext,
+        now: i64,
+    ) -> Result<IssuedSession, AuthError> {
+        if !self.local_enabled {
+            return Err(AuthError::Forbidden("local authentication is disabled".into()));
+        }
+
+        let Some(user) = self.users.find_by_username(username).await? else {
+            providers::local::verify_dummy_password(password).await;
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                    .with_actor(None, Some(username.to_owned()))
+                    .with_method(AuthMethod::Local)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("user_not_found"),
+            )
+            .await?;
+            return Err(AuthError::InvalidCredentials);
+        };
+
+        if user.disabled {
+            providers::local::verify_dummy_password(password).await;
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id), Some(user.username))
+                    .with_method(AuthMethod::Local)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("account_disabled"),
+            )
+            .await?;
+            return Err(AuthError::InvalidCredentials);
+        }
+
+        if let Some(until) = user.locked_until
+            && now < until
+        {
+            providers::local::verify_dummy_password(password).await;
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id), Some(user.username))
+                    .with_method(AuthMethod::Local)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("account_locked"),
+            )
+            .await?;
+            return Err(AuthError::AccountLocked { until_unix: until });
+        }
+
+        let Some(stored_hash) = user.password_hash.clone() else {
+            providers::local::verify_dummy_password(password).await;
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id), Some(user.username))
+                    .with_method(AuthMethod::Local)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("no_local_password"),
+            )
+            .await?;
+            return Err(AuthError::InvalidCredentials);
+        };
+
+        let valid = providers::local::verify_password(password, stored_hash).await?;
+        if !valid {
+            let (attempts, locked_until) = self
+                .users
+                .record_login_failure(
+                    &user.id,
+                    now,
+                    self.config.rate_limit.max_failed_per_account,
+                    self.config.rate_limit.lockout_secs,
+                )
+                .await?;
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id.clone()), Some(user.username.clone()))
+                    .with_method(AuthMethod::Local)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("invalid_password")
+                    .with_detail("failed_attempts", attempts.to_string()),
+            )
+            .await?;
+            if let Some(until) = locked_until {
+                self.emit_audit(
+                    AuditEvent::new(AuditEventType::AuthLockout, AuditOutcome::Failure)
+                        .with_actor(Some(user.id), Some(user.username))
+                        .with_method(AuthMethod::Local)
+                        .with_ip(ctx.ip_addr.clone())
+                        .with_reason("max_failed_attempts_exceeded")
+                        .with_detail("locked_until", until.to_string()),
+                )
+                .await?;
+                return Err(AuthError::AccountLocked { until_unix: until });
+            }
+            return Err(AuthError::InvalidCredentials);
+        }
+
+        // [H-CORE-3] Fail closed if account requires TOTP MFA but crate was compiled without `totp`.
+        #[cfg(not(feature = "totp"))]
+        if user.totp_enabled {
+            return Err(AuthError::config("user has TOTP MFA enabled but crate was built without feature 'totp'"));
+        }
+
+        // [H-CORE-1] Check TOTP BEFORE resetting `failed_attempts` so password knowledge cannot reset
+        // MFA brute-force failure counters!
+        #[cfg(feature = "totp")]
+        if user.totp_enabled {
+            let challenge_token = self.create_mfa_challenge(&user.id, AuthMethod::Local, vec![Amr::Pwd]).await?;
+            return Err(AuthError::MfaRequired { challenge_token });
+        }
+
+        if user.failed_attempts > 0 || user.locked_until.is_some() {
+            self.users.reset_login_failures(&user.id).await?;
+        }
+
+        let issued =
+            self.issue_session(&user, AuthMethod::Local, vec![Amr::Pwd], user.id.clone(), BTreeMap::new(), ctx).await?;
+
+        self.emit_audit_or_revoke_session(
+            AuditEvent::new(AuditEventType::AuthLoginOk, AuditOutcome::Success)
+                .with_actor(Some(user.id), Some(user.username))
+                .with_method(AuthMethod::Local)
+                .with_session_id(issued.session.session_id.clone())
+                .with_ip(ctx.ip_addr.clone()),
+            &issued.session.session_id,
+        )
+        .await?;
+
+        Ok(issued)
+    }
+
+    /// Unified LDAP-with-local-fallback login that charges IP rate limiting ONCE and avoids
+    /// emitting spurious LDAP failure alerts when falling back to a local account.
+    #[cfg(all(feature = "ldap", feature = "local"))]
+    #[tracing::instrument(skip_all)]
+    pub async fn login_ldap_or_local(
+        &self,
+        username: &str,
+        password: SecretString,
+        ctx: &RequestContext,
+    ) -> Result<IssuedSession, AuthError> {
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+
+        if self.ldap_provider.is_some() {
+            let fallback_allowed = self.config.ldap_fallback_to_local && self.local_enabled;
+            match self.login_ldap_inner(username, &password, ctx, now, fallback_allowed).await {
+                Ok(session) => return Ok(session),
+                Err((AuthError::InvalidCredentials, true)) if fallback_allowed => {
+                    return self.login_local_inner(username, password, ctx, now).await;
+                }
+                Err((err, _)) => return Err(err),
+            }
+        }
+        self.login_local_inner(username, password, ctx, now).await
+    }
+
+    /// Creates a short-lived single-use MFA challenge token (TTL 5 min), storing ONLY `SHA-256(token)` as the challenge ID.
+    #[cfg(all(feature = "totp", any(feature = "local", feature = "ldap", feature = "oidc")))]
+    async fn create_mfa_challenge(
+        &self,
+        user_id: &str,
+        auth_method: AuthMethod,
+        initial_amr: Vec<Amr>,
+    ) -> Result<SecretString, AuthError> {
+        let token = generate_opaque_token();
+        let storage_key = sha256_hex(token.expose().as_bytes());
+        let expires_at = crypto::now_unix_secs().saturating_add(DEFAULT_MFA_CHALLENGE_TTL_SECS);
+        let pending = PendingMfaChallenge { user_id: user_id.to_owned(), auth_method, initial_amr };
+        let payload = serde_json::to_value(&pending)
+            .map_err(|e| AuthError::storage_with_source("failed to serialize MFA challenge", e))?;
+        self.challenges.put_challenge(&storage_key, MFA_CHALLENGE_KIND, "", payload, expires_at).await?;
+        Ok(token)
+    }
+
+    #[cfg(feature = "totp")]
+    fn totp_enroll_storage_key(user_id: &str) -> String {
+        format!("totp_enroll:{}", sha256_hex(user_id.as_bytes()))
+    }
+
+    /// Generates a new pending TOTP enrollment for `user_id` stored in `ChallengeStore` (TTL 10 min)
+    /// WITHOUT mutating `UserRecord` until confirmed via `confirm_totp_enrollment` (H-CORE-6).
+    #[cfg(feature = "totp")]
+    #[tracing::instrument(skip_all, fields(user_id = %user_id))]
+    pub async fn begin_totp_enrollment(&self, user_id: &str) -> Result<providers::totp::TotpEnrollment, AuthError> {
+        let master_key =
+            self.master_key.as_ref().ok_or_else(|| AuthError::config("MasterKey is required for TOTP encryption"))?;
+        let user = self.users.find_by_id(user_id).await?.ok_or(AuthError::Unauthorized)?;
+        if user.disabled {
+            return Err(AuthError::Unauthorized);
+        }
+        let now = crypto::now_unix_secs();
+        if let Some(until) = user.locked_until
+            && now < until
+        {
+            return Err(AuthError::AccountLocked { until_unix: until });
+        }
+
+        let created = providers::totp::create_enrollment_internal(
+            master_key,
+            &user.id,
+            &self.config.totp_issuer,
+            &user.username,
+        )?;
+
+        let pending = PendingTotpEnrollment {
+            user_id: user.id.clone(),
+            encrypted_secret: created.encrypted_secret,
+            recovery_hashes: created.recovery_hashes,
+        };
+        let payload = serde_json::to_value(&pending)
+            .map_err(|e| AuthError::storage_with_source("failed to serialize pending TOTP enrollment", e))?;
+        let key = Self::totp_enroll_storage_key(&user.id);
+        let expires_at = now.saturating_add(DEFAULT_TOTP_ENROLL_TTL_SECS);
+        self.challenges.put_challenge(&key, TOTP_ENROLL_CHALLENGE_KIND, "", payload, expires_at).await?;
+        Ok(created.enrollment)
+    }
+
+    /// Confirms and atomically commits pending TOTP enrollment once the user supplies a valid 6-digit code.
+    /// Enforces per-IP rate limiting, `!user.disabled`, `!locked_until`, per-enrollment attempt limit,
+    /// atomic [`UserStore::commit_totp_enrollment`], and audit logging.
+    #[cfg(feature = "totp")]
+    #[tracing::instrument(skip_all, fields(user_id = %user_id))]
+    pub async fn confirm_totp_enrollment(
+        &self,
+        user_id: &str,
+        code: &str,
+        ctx: &RequestContext,
+    ) -> Result<(), AuthError> {
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+
+        let master_key = self.master_key.as_ref().ok_or_else(|| AuthError::config("MasterKey is required for TOTP"))?;
+        let user = self.users.find_by_id(user_id).await?.ok_or(AuthError::Unauthorized)?;
+        if user.disabled {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthMfaFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id), Some(user.username))
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("totp_enrollment_account_disabled"),
+            )
+            .await?;
+            return Err(AuthError::Unauthorized);
+        }
+        if let Some(until) = user.locked_until
+            && now < until
+        {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthMfaFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id), Some(user.username))
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("totp_enrollment_account_locked"),
+            )
+            .await?;
+            return Err(AuthError::AccountLocked { until_unix: until });
+        }
+
+        let key = Self::totp_enroll_storage_key(&user.id);
+        let Some((raw, attempt)) = self
+            .challenges
+            .increment_challenge_attempts(&key, TOTP_ENROLL_CHALLENGE_KIND, MAX_MFA_ATTEMPTS_PER_CHALLENGE)
+            .await?
+        else {
+            return Err(AuthError::InvalidChallenge);
+        };
+        let pending: PendingTotpEnrollment = serde_json::from_value(raw).map_err(|_| AuthError::InvalidChallenge)?;
+        if pending.user_id != user.id {
+            return Err(AuthError::InvalidChallenge);
+        }
+
+        let Some(step) =
+            providers::totp::verify_encrypted_totp(master_key, &user.id, &pending.encrypted_secret, code, now, None)?
+        else {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthMfaFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id.clone()), Some(user.username.clone()))
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("invalid_totp_enrollment_code"),
+            )
+            .await?;
+            return Err(AuthError::InvalidCredentials);
+        };
+
+        // Atomically consume pending enrollment if not already consumed on the final allowed attempt.
+        if attempt < MAX_MFA_ATTEMPTS_PER_CHALLENGE
+            && self.challenges.consume_challenge_once(&key, TOTP_ENROLL_CHALLENGE_KIND).await?.is_none()
+        {
+            return Err(AuthError::InvalidChallenge);
+        }
+
+        // Atomically commit TOTP secret, recovery hashes, monotonic replay step, and enable flag.
+        self.users.commit_totp_enrollment(&user.id, pending.encrypted_secret, pending.recovery_hashes, step).await?;
+
+        self.emit_audit(
+            AuditEvent::new(AuditEventType::AuthMfaOk, AuditOutcome::Success)
+                .with_actor(Some(user.id), Some(user.username))
+                .with_ip(ctx.ip_addr.clone())
+                .with_detail("action", "totp_enrolled"),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Completes 2-step MFA verification (`POST /auth/mfa/verify`) using either a 6-digit TOTP code
+    /// or a one-time recovery code (`XXXX-XXXX`), issuing a fresh rotated session with `Amr::Otp` or `Amr::RecoveryCode`.
+    #[cfg(feature = "totp")]
+    #[tracing::instrument(skip_all)]
+    pub async fn verify_mfa(
+        &self,
+        challenge_token: &str,
+        code: &str,
+        ctx: &RequestContext,
+    ) -> Result<IssuedSession, AuthError> {
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+
+        let master_key =
+            self.master_key.as_ref().ok_or_else(|| AuthError::config("MasterKey is required for TOTP verification"))?;
+
+        // [H-CORE-5 + M1] Hash challenge_token before lookup AND atomically increment attempts
+        // BEFORE verifying the code so parallel requests cannot bypass MAX_MFA_ATTEMPTS_PER_CHALLENGE.
+        let storage_key = sha256_hex(challenge_token.as_bytes());
+        let Some((raw, attempt)) = self
+            .challenges
+            .increment_challenge_attempts(&storage_key, MFA_CHALLENGE_KIND, MAX_MFA_ATTEMPTS_PER_CHALLENGE)
+            .await?
+        else {
+            return Err(AuthError::InvalidChallenge);
+        };
+        let pending: PendingMfaChallenge = serde_json::from_value(raw).map_err(|_| AuthError::InvalidChallenge)?;
+
+        let user = self.users.find_by_id(&pending.user_id).await?.ok_or(AuthError::InvalidChallenge)?;
+        if user.disabled || !user.totp_enabled {
+            if attempt < MAX_MFA_ATTEMPTS_PER_CHALLENGE {
+                let _ = self.challenges.consume_challenge_once(&storage_key, MFA_CHALLENGE_KIND).await;
+            }
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthMfaFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id), Some(user.username))
+                    .with_method(pending.auth_method)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason(if user.disabled { "account_disabled" } else { "totp_not_enabled" }),
+            )
+            .await?;
+            return Err(AuthError::Unauthorized);
+        }
+        if let Some(until) = user.locked_until
+            && now < until
+        {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthMfaFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id), Some(user.username))
+                    .with_method(pending.auth_method)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("account_locked"),
+            )
+            .await?;
+            return Err(AuthError::AccountLocked { until_unix: until });
+        }
+
+        enum MfaFactorCandidate {
+            Totp(i64),
+            Recovery(String),
+        }
+
+        let mut candidate: Option<MfaFactorCandidate> = None;
+        if let Some(enc) = user.totp_secret_enc.as_deref()
+            && let Some(step) =
+                providers::totp::verify_encrypted_totp(master_key, &user.id, enc, code, now, user.totp_last_step)?
+        {
+            candidate = Some(MfaFactorCandidate::Totp(step));
+        }
+        if candidate.is_none()
+            && let Some(matched_entry) =
+                providers::totp::match_recovery_code_keyed(master_key, code, &user.recovery_hashes)?
+        {
+            candidate = Some(MfaFactorCandidate::Recovery(matched_entry));
+        }
+
+        let mut verified_amr: Option<Amr> = None;
+        if let Some(factor) = candidate {
+            // Atomically consume the pending MFA challenge BEFORE burning the one-time factor
+            // so a losing concurrent request can NEVER destroy a valid recovery code!
+            if attempt < MAX_MFA_ATTEMPTS_PER_CHALLENGE {
+                let consumed = self.challenges.consume_challenge_once(&storage_key, MFA_CHALLENGE_KIND).await?;
+                if consumed.is_none() {
+                    return Err(AuthError::InvalidChallenge);
+                }
+            }
+            match factor {
+                MfaFactorCandidate::Totp(step) => {
+                    if self.users.update_totp_last_step(&user.id, step).await? {
+                        verified_amr = Some(Amr::Otp);
+                    }
+                }
+                MfaFactorCandidate::Recovery(entry) => {
+                    if self.users.consume_recovery_hash(&user.id, &entry).await? {
+                        verified_amr = Some(Amr::RecoveryCode);
+                    }
+                }
+            }
+        }
+
+        let Some(mfa_amr) = verified_amr else {
+            let (_attempts, locked_until) = self
+                .users
+                .record_login_failure(
+                    &user.id,
+                    now,
+                    self.config.rate_limit.max_failed_per_account,
+                    self.config.rate_limit.lockout_secs,
+                )
+                .await?;
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthMfaFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id.clone()), Some(user.username.clone()))
+                    .with_method(pending.auth_method)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("invalid_or_replayed_mfa_code"),
+            )
+            .await?;
+            if let Some(until) = locked_until {
+                self.emit_audit(
+                    AuditEvent::new(AuditEventType::AuthLockout, AuditOutcome::Failure)
+                        .with_actor(Some(user.id), Some(user.username))
+                        .with_method(pending.auth_method)
+                        .with_ip(ctx.ip_addr.clone())
+                        .with_reason("max_failed_attempts_exceeded")
+                        .with_detail("locked_until", until.to_string()),
+                )
+                .await?;
+                return Err(AuthError::AccountLocked { until_unix: until });
+            }
+            return Err(AuthError::InvalidCredentials);
+        };
+
+        if user.failed_attempts > 0 || user.locked_until.is_some() {
+            self.users.reset_login_failures(&user.id).await?;
+        }
+
+        let mut amr = pending.initial_amr;
+        amr.push(mfa_amr);
+
+        let subject = if matches!(pending.auth_method, AuthMethod::Ldap | AuthMethod::Oidc) {
+            user.external_sub.clone().unwrap_or_else(|| user.id.clone())
+        } else {
+            user.id.clone()
+        };
+
+        let issued = self.issue_session(&user, pending.auth_method, amr, subject, BTreeMap::new(), ctx).await?;
+
+        self.emit_audit_or_revoke_session(
+            AuditEvent::new(AuditEventType::AuthMfaOk, AuditOutcome::Success)
+                .with_actor(Some(user.id), Some(user.username))
+                .with_method(pending.auth_method)
+                .with_session_id(issued.session.session_id.clone())
+                .with_ip(ctx.ip_addr.clone())
+                .with_detail("mfa_amr", mfa_amr.as_str()),
+            &issued.session.session_id,
+        )
+        .await?;
+
+        Ok(issued)
+    }
+
+    /// LDAP / Active Directory authentication with automatic scoped local user sync.
+    #[cfg(feature = "ldap")]
+    #[tracing::instrument(skip_all)]
+    pub async fn login_ldap(
+        &self,
+        username: &str,
+        password: SecretString,
+        ctx: &RequestContext,
+    ) -> Result<IssuedSession, AuthError> {
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+        self.login_ldap_inner(username, &password, ctx, now, false).await.map_err(|(err, _)| err)
+    }
+
+    /// Returns `Err((auth_error, can_fallback_to_local))` so `login_ldap_or_local` only falls back
+    /// on genuine LDAP misses (`ldap_user_not_found_or_ambiguous`), never on `invalid_password`,
+    /// disabled accounts, or group denials.
+    #[cfg(feature = "ldap")]
+    async fn login_ldap_inner(
+        &self,
+        username: &str,
+        password: &SecretString,
+        ctx: &RequestContext,
+        now: i64,
+        suppress_miss_audit: bool,
+    ) -> Result<IssuedSession, (AuthError, bool)> {
+        let provider =
+            self.ldap_provider.as_ref().ok_or_else(|| (AuthError::config("LDAP provider is not configured"), false))?;
+
+        // Pre-check local lockout / disabled state for an existing LDAP account BEFORE hitting the DC.
+        // Also check `"{username}@ldap"` when a local account occupies the bare `username`,
+        // preventing lockout bypass on `alice` / `alice@ldap` collisions.
+        let existing_ldap = match self.users.find_by_username(username).await.map_err(|e| (e, false))? {
+            Some(u) if u.external_provider.as_deref() == Some("ldap") => Some(u),
+            Some(_) | None => self
+                .users
+                .find_by_username(&format!("{username}@ldap"))
+                .await
+                .map_err(|e| (e, false))?
+                .filter(|u| u.external_provider.as_deref() == Some("ldap")),
+        };
+        if let Some(existing_local) = &existing_ldap {
+            if existing_local.disabled {
+                self.emit_audit(
+                    AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                        .with_actor(Some(existing_local.id.clone()), Some(existing_local.username.clone()))
+                        .with_method(AuthMethod::Ldap)
+                        .with_ip(ctx.ip_addr.clone())
+                        .with_reason("account_disabled"),
+                )
+                .await
+                .map_err(|e| (e, false))?;
+                return Err((AuthError::InvalidCredentials, false));
+            }
+            if let Some(until) = existing_local.locked_until
+                && now < until
+            {
+                self.emit_audit(
+                    AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                        .with_actor(Some(existing_local.id.clone()), Some(existing_local.username.clone()))
+                        .with_method(AuthMethod::Ldap)
+                        .with_ip(ctx.ip_addr.clone())
+                        .with_reason("account_locked"),
+                )
+                .await
+                .map_err(|e| (e, false))?;
+                return Err((AuthError::AccountLocked { until_unix: until }, false));
+            }
+        }
+
+        let identity = match provider.authenticate_with_reason(username, password).await {
+            Ok(id) => id,
+            Err((err, reason, maybe_subject)) => {
+                // Resolve exact LDAP user via immutable subject if username lookup missed (e.g., collision suffix).
+                let target_ldap = match (&existing_ldap, maybe_subject.as_deref()) {
+                    (Some(u), _) => Some(u.clone()),
+                    (None, Some(sub)) => self.users.find_by_external_sub("ldap", sub).await.map_err(|e| (e, false))?,
+                    (None, None) => None,
+                };
+
+                // Record failed LDAP password attempt against existing LDAP user for local lockout defense.
+                if matches!(err, AuthError::InvalidCredentials)
+                    && reason == "invalid_password"
+                    && let Some(existing_local) = &target_ldap
+                {
+                    let (_attempts, locked_until) = self
+                        .users
+                        .record_login_failure(
+                            &existing_local.id,
+                            now,
+                            self.config.rate_limit.max_failed_per_account,
+                            self.config.rate_limit.lockout_secs,
+                        )
+                        .await
+                        .map_err(|e| (e, false))?;
+                    if let Some(until) = locked_until {
+                        self.emit_audit(
+                            AuditEvent::new(AuditEventType::AuthLockout, AuditOutcome::Failure)
+                                .with_actor(Some(existing_local.id.clone()), Some(existing_local.username.clone()))
+                                .with_method(AuthMethod::Ldap)
+                                .with_ip(ctx.ip_addr.clone())
+                                .with_reason("max_failed_attempts_exceeded")
+                                .with_detail("locked_until", until.to_string()),
+                        )
+                        .await
+                        .map_err(|e| (e, false))?;
+                        return Err((AuthError::AccountLocked { until_unix: until }, false));
+                    }
+                }
+                // Strictly allow fallback to local password ONLY when LDAP reported user not found / ambiguous!
+                let can_fallback = target_ldap.is_none()
+                    && matches!(err, AuthError::InvalidCredentials)
+                    && reason == "ldap_user_not_found_or_ambiguous";
+                if !(suppress_miss_audit && can_fallback) {
+                    self.emit_audit(
+                        AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                            .with_actor(
+                                target_ldap.as_ref().map(|u| u.id.clone()),
+                                Some(target_ldap.as_ref().map_or_else(|| username.to_owned(), |u| u.username.clone())),
+                            )
+                            .with_method(AuthMethod::Ldap)
+                            .with_ip(ctx.ip_addr.clone())
+                            .with_reason(reason),
+                    )
+                    .await
+                    .map_err(|e| (e, false))?;
+                }
+                return Err((err, can_fallback));
+            }
+        };
+
+        let managed_keys: Vec<String> = provider.config().attribute_map.keys().cloned().collect();
+        let user = self
+            .upsert_external_user(
+                "ldap",
+                &identity.subject,
+                &identity.username,
+                identity.display_name,
+                identity.email,
+                identity.groups,
+                &managed_keys,
+                identity.attributes,
+                now,
+                AuthMethod::Ldap,
+                ctx,
+            )
+            .await
+            .map_err(|e| (e, false))?;
+
+        if let Some(until) = user.locked_until
+            && now < until
+        {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id), Some(user.username))
+                    .with_method(AuthMethod::Ldap)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("account_locked"),
+            )
+            .await
+            .map_err(|e| (e, false))?;
+            return Err((AuthError::AccountLocked { until_unix: until }, false));
+        }
+
+        #[cfg(not(feature = "totp"))]
+        if user.totp_enabled {
+            return Err((
+                AuthError::config("user has TOTP MFA enabled but crate was built without feature 'totp'"),
+                false,
+            ));
+        }
+
+        #[cfg(feature = "totp")]
+        if user.totp_enabled {
+            let challenge_token =
+                self.create_mfa_challenge(&user.id, AuthMethod::Ldap, vec![Amr::Pwd]).await.map_err(|e| (e, false))?;
+            return Err((AuthError::MfaRequired { challenge_token }, false));
+        }
+
+        if user.failed_attempts > 0 || user.locked_until.is_some() {
+            self.users.reset_login_failures(&user.id).await.map_err(|e| (e, false))?;
+        }
+
+        let issued = self
+            .issue_session(&user, AuthMethod::Ldap, vec![Amr::Pwd], identity.subject, BTreeMap::new(), ctx)
+            .await
+            .map_err(|e| (e, false))?;
+
+        self.emit_audit_or_revoke_session(
+            AuditEvent::new(AuditEventType::AuthLoginOk, AuditOutcome::Success)
+                .with_actor(Some(user.id), Some(user.username))
+                .with_method(AuthMethod::Ldap)
+                .with_session_id(issued.session.session_id.clone())
+                .with_ip(ctx.ip_addr.clone()),
+            &issued.session.session_id,
+        )
+        .await
+        .map_err(|e| (e, false))?;
+
+        Ok(issued)
+    }
+
+    /// Returns the configured challenge TTL for a registered OIDC provider, or `None` if unknown.
+    #[cfg(all(feature = "oidc", feature = "axum"))]
+    pub(crate) fn oidc_provider_challenge_ttl_secs(&self, provider_name: &str) -> Option<i64> {
+        self.oidc_providers.get(provider_name).map(|p| p.config().challenge_ttl_secs)
+    }
+
+    /// Emits an `AUTH_LOGIN_FAIL` audit event for an OIDC flow failure (e.g., IdP error redirect or state cookie mismatch).
+    #[cfg(all(feature = "oidc", feature = "axum"))]
+    pub(crate) async fn audit_oidc_failure(
+        &self,
+        provider_name: &str,
+        reason: &str,
+        idp_error: Option<&str>,
+        ctx: &RequestContext,
+    ) -> Result<(), AuthError> {
+        let mut ev = AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+            .with_method(AuthMethod::Oidc)
+            .with_ip(ctx.ip_addr.clone())
+            .with_detail("provider", provider_name)
+            .with_reason(reason);
+        if let Some(err) = idp_error {
+            ev = ev.with_detail("idp_error", err);
+        }
+        self.emit_audit(ev).await
+    }
+
+    /// Consumes and discards a pending OIDC `state` challenge strictly scoped to `provider_name`.
+    #[cfg(all(feature = "oidc", feature = "axum"))]
+    pub(crate) async fn discard_oidc_state(&self, provider_name: &str, state: &str) -> Result<(), AuthError> {
+        if state.trim().is_empty() {
+            return Ok(());
+        }
+        let storage_key = providers::oidc::oidc_state_storage_key(state);
+        let kind = providers::oidc::oidc_challenge_kind(provider_name);
+        let _ = self.challenges.consume_challenge_once(&storage_key, &kind).await?;
+        Ok(())
+    }
+
+    /// Builds an OIDC RP-Initiated Logout URL for `provider_name` if the IdP exposes `end_session_endpoint`.
+    #[cfg(feature = "oidc")]
+    pub async fn build_oidc_logout_url(
+        &self,
+        provider_name: &str,
+        id_token_hint: Option<&str>,
+        post_logout_redirect_uri: Option<&str>,
+    ) -> Result<Option<String>, AuthError> {
+        let provider = self
+            .oidc_providers
+            .get(provider_name)
+            .ok_or_else(|| AuthError::Forbidden("unknown OIDC provider".into()))?;
+        provider.build_logout_url(id_token_hint, post_logout_redirect_uri).await
+    }
+
+    /// Starts an OIDC Authorization Code + PKCE S256 login flow for `provider_name`.
+    #[cfg(feature = "oidc")]
+    #[tracing::instrument(skip_all, fields(provider = %provider_name))]
+    pub async fn start_oidc_login(
+        &self,
+        provider_name: &str,
+        redirect_to: Option<String>,
+    ) -> Result<providers::oidc::OidcStartResult, AuthError> {
+        let provider = self
+            .oidc_providers
+            .get(provider_name)
+            .ok_or_else(|| AuthError::Forbidden("unknown OIDC provider".into()))?;
+        provider.start_login(self.challenges.as_ref(), redirect_to).await
+    }
+
+    /// Completes an OIDC callback, upserts the federated user (checking `disabled` & `locked_until`,
+    /// and optionally enforcing local TOTP MFA when `AuthConfig::enforce_local_mfa_for_oidc` is `true`),
+    /// and issues a rotated session with `Amr::Sso`.
+    #[cfg(feature = "oidc")]
+    #[tracing::instrument(skip_all, fields(provider = %provider_name))]
+    pub async fn complete_oidc_callback(
+        &self,
+        provider_name: &str,
+        code: &str,
+        state: &str,
+        ctx: &RequestContext,
+    ) -> Result<(IssuedSession, Option<String>), AuthError> {
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+
+        let provider = self
+            .oidc_providers
+            .get(provider_name)
+            .ok_or_else(|| AuthError::Forbidden("unknown OIDC provider".into()))?;
+
+        let identity = match provider.complete_callback(self.challenges.as_ref(), code, state).await {
+            Ok(id) => id,
+            Err(err) => {
+                self.emit_audit(
+                    AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                        .with_method(AuthMethod::Oidc)
+                        .with_ip(ctx.ip_addr.clone())
+                        .with_detail("provider", provider_name)
+                        .with_reason(format!("oidc_callback_failed: {err}")),
+                )
+                .await?;
+                return Err(err);
+            }
+        };
+
+        let ext_provider = format!("oidc:{provider_name}");
+        let managed_keys: Vec<String> = provider.config().attribute_claims.keys().cloned().collect();
+        let user = self
+            .upsert_external_user(
+                &ext_provider,
+                &identity.subject,
+                &identity.username,
+                identity.display_name,
+                identity.email,
+                identity.groups,
+                &managed_keys,
+                identity.attributes,
+                now,
+                AuthMethod::Oidc,
+                ctx,
+            )
+            .await?;
+
+        if let Some(until) = user.locked_until
+            && now < until
+        {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id), Some(user.username))
+                    .with_method(AuthMethod::Oidc)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_detail("provider", provider_name)
+                    .with_reason("account_locked"),
+            )
+            .await?;
+            return Err(AuthError::AccountLocked { until_unix: until });
+        }
+
+        if self.config.enforce_local_mfa_for_oidc && user.totp_enabled {
+            #[cfg(not(feature = "totp"))]
+            return Err(AuthError::config(
+                "enforce_local_mfa_for_oidc is enabled for a TOTP user, but crate was built without feature 'totp'",
+            ));
+
+            #[cfg(feature = "totp")]
+            {
+                let challenge_token = self.create_mfa_challenge(&user.id, AuthMethod::Oidc, vec![Amr::Sso]).await?;
+                return Err(AuthError::MfaRequired { challenge_token });
+            }
+        }
+
+        let issued =
+            self.issue_session(&user, AuthMethod::Oidc, vec![Amr::Sso], identity.subject, BTreeMap::new(), ctx).await?;
+
+        self.emit_audit_or_revoke_session(
+            AuditEvent::new(AuditEventType::AuthLoginOk, AuditOutcome::Success)
+                .with_actor(Some(user.id), Some(user.username))
+                .with_method(AuthMethod::Oidc)
+                .with_session_id(issued.session.session_id.clone())
+                .with_ip(ctx.ip_addr.clone())
+                .with_detail("provider", provider_name),
+            &issued.session.session_id,
+        )
+        .await?;
+
+        Ok((issued, identity.redirect_to))
+    }
+
+    #[cfg(any(feature = "oidc", feature = "ldap"))]
+    #[expect(clippy::too_many_arguments, reason = "internal federated user upsert helper")]
+    async fn upsert_external_user(
+        &self,
+        provider: &str,
+        sub: &str,
+        username: &str,
+        display_name: Option<String>,
+        email: Option<String>,
+        groups: std::collections::BTreeSet<String>,
+        managed_attr_keys: &[String],
+        attributes: BTreeMap<String, String>,
+        now: i64,
+        auth_method: AuthMethod,
+        ctx: &RequestContext,
+    ) -> Result<UserRecord, AuthError> {
+        if let Some(existing) = self.users.find_by_external_sub(provider, sub).await? {
+            if existing.disabled {
+                self.emit_audit(
+                    AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                        .with_actor(Some(existing.id), Some(existing.username))
+                        .with_method(auth_method)
+                        .with_ip(ctx.ip_addr.clone())
+                        .with_reason("account_disabled"),
+                )
+                .await?;
+                return Err(AuthError::InvalidCredentials);
+            }
+            // [H-CORE-4] Scoped profile sync: NEVER overwrites disabled/roles/totp_*/recovery_hashes/lockout!
+            let Some(synced) = self
+                .users
+                .sync_external_profile(&existing.id, display_name, email, groups, managed_attr_keys, attributes)
+                .await?
+            else {
+                self.emit_audit(
+                    AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                        .with_actor(Some(existing.id), Some(existing.username))
+                        .with_method(auth_method)
+                        .with_ip(ctx.ip_addr.clone())
+                        .with_reason("account_disabled"),
+                )
+                .await?;
+                return Err(AuthError::InvalidCredentials);
+            };
+            return Ok(synced);
+        }
+
+        let final_username = if self.users.find_by_username(username).await?.is_some() {
+            format!("{username}@{provider}")
+        } else {
+            username.to_owned()
+        };
+
+        let mut user = UserRecord::new(Uuid::new_v4().to_string(), final_username, now);
+        user.external_provider = Some(provider.to_owned());
+        user.external_sub = Some(sub.to_owned());
+        user.display_name = display_name.clone();
+        user.email = email.clone();
+        user.groups = groups.clone();
+        user.attributes = attributes.clone();
+
+        match self.users.create_user(user.clone()).await {
+            Ok(()) => Ok(user),
+            Err(create_err) => {
+                // Concurrent first-login race on (provider, sub) OR username collision with another account.
+                if let Some(existing) = self.users.find_by_external_sub(provider, sub).await? {
+                    if existing.disabled {
+                        self.emit_audit(
+                            AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                                .with_actor(Some(existing.id), Some(existing.username))
+                                .with_method(auth_method)
+                                .with_ip(ctx.ip_addr.clone())
+                                .with_reason("account_disabled"),
+                        )
+                        .await?;
+                        return Err(AuthError::InvalidCredentials);
+                    }
+                    let Some(synced) = self
+                        .users
+                        .sync_external_profile(&existing.id, display_name, email, groups, managed_attr_keys, attributes)
+                        .await?
+                    else {
+                        self.emit_audit(
+                            AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                                .with_actor(Some(existing.id), Some(existing.username))
+                                .with_method(auth_method)
+                                .with_ip(ctx.ip_addr.clone())
+                                .with_reason("account_disabled"),
+                        )
+                        .await?;
+                        return Err(AuthError::InvalidCredentials);
+                    };
+                    return Ok(synced);
+                }
+                if self.users.find_by_username(&user.username).await?.is_some() {
+                    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+                    user.id = Uuid::new_v4().to_string();
+                    user.username = format!("{username}@{provider}_{suffix}");
+                    self.users.create_user(user.clone()).await?;
+                    return Ok(user);
+                }
+                Err(create_err)
+            }
+        }
+    }
+
+    /// Verifies a Kazakhstan NCA RK CMS document signature (`SignOnly` key usage policy)
+    /// without creating a login session. Enforces payload match, certificate validity window,
+    /// `SignOnly` key usage, revocation, mod-11 IIN/BIN validation, BIN allowlist, and emits audit.
+    #[cfg(feature = "kz")]
+    #[tracing::instrument(skip_all)]
+    pub async fn verify_kz_document_signature(
+        &self,
+        cms_base64: &str,
+        expected_payload: &[u8],
+        ctx: &RequestContext,
+    ) -> Result<providers::kz::KzVerifiedCert, AuthError> {
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+
+        let (cfg, verifier) =
+            self.kz_backend.as_ref().ok_or_else(|| AuthError::config("KZ EDS provider is not configured"))?;
+        let opts = cfg.sign_verify_options();
+
+        let cert = match verifier.verify_cms(cms_base64, expected_payload, opts).await {
+            Ok(c) => c,
+            Err(err) => {
+                let reason = match &err {
+                    AuthError::KzEdsRejected { code, reason } => format!("{}: {reason}", code.as_str()),
+                    other => format!("verifier_error: {other}"),
+                };
+                self.emit_audit(
+                    AuditEvent::new(AuditEventType::AuthKzEdsFail, AuditOutcome::Failure)
+                        .with_method(AuthMethod::KzEds)
+                        .with_ip(ctx.ip_addr.clone())
+                        .with_detail("flow", "document_sign")
+                        .with_reason(reason),
+                )
+                .await?;
+                return Err(err);
+            }
+        };
+
+        let build_reject_event = |code: KzRejectCode, reason: &str, cert_serial: &str, iin: &str| {
+            let mut ev = AuditEvent::new(AuditEventType::AuthKzEdsFail, AuditOutcome::Failure)
+                .with_method(AuthMethod::KzEds)
+                .with_ip(ctx.ip_addr.clone())
+                .with_detail("flow", "document_sign")
+                .with_detail("cert_serial", cert_serial)
+                .with_reason(format!("{}: {reason}", code.as_str()));
+            if let Some(iin_key) = &cfg.iin_attribute {
+                ev = ev.with_actor_attribute(iin_key.clone(), iin);
+            }
+            ev
+        };
+
+        let reject_reason: Option<(KzRejectCode, &'static str)> =
+            if !crypto::ct_eq(&cert.payload_bytes, expected_payload) {
+                Some((
+                    KzRejectCode::PayloadMismatch,
+                    "signed document CMS payload does not match expected document bytes",
+                ))
+            } else if now < cert.not_before || now > cert.not_after {
+                Some((KzRejectCode::CertificateExpired, "signing certificate is expired or not yet valid"))
+            } else if !cert.key_usage.satisfies(providers::kz::KzKeyUsagePolicy::SignOnly) {
+                Some((KzRejectCode::InvalidKeyUsage, "signing certificate does not satisfy SignOnly key usage policy"))
+            } else if opts.revocation_required() && !cert.revocation_checked {
+                Some((
+                    KzRejectCode::RevocationCheckFailed,
+                    "signing certificate revocation status was not verified (fail-closed)",
+                ))
+            } else if !providers::kz::iin_bin::is_valid_iin(&cert.iin) {
+                Some((KzRejectCode::InvalidIinBin, "signing certificate IIN failed mod-11 validation"))
+            } else if cert.bin.as_deref().is_some_and(|bin| !providers::kz::iin_bin::is_valid_bin(bin)) {
+                Some((KzRejectCode::InvalidIinBin, "signing certificate BIN failed mod-11 validation"))
+            } else if !cfg.allowed_bins.is_empty() && !cert.bin.as_ref().is_some_and(|b| cfg.allowed_bins.contains(b)) {
+                Some((KzRejectCode::BinNotAllowed, "signing certificate BIN is not in allowed_bins"))
+            } else {
+                None
+            };
+        if let Some((code, reason)) = reject_reason {
+            self.emit_audit(build_reject_event(code, reason, &cert.cert_serial, &cert.iin)).await?;
+            return Err(AuthError::KzEdsRejected { code, reason: reason.to_owned() });
+        }
+
+        let mut ev = AuditEvent::new(AuditEventType::AuthKzEdsOk, AuditOutcome::Success)
+            .with_method(AuthMethod::KzEds)
+            .with_ip(ctx.ip_addr.clone())
+            .with_detail("flow", "document_sign")
+            .with_detail("cert_serial", cert.cert_serial.clone());
+        if let Some(iin_key) = &cfg.iin_attribute {
+            ev = ev.with_actor_attribute(iin_key.clone(), cert.iin.clone());
+        }
+        if let Some(bin_key) = &cfg.bin_attribute
+            && let Some(bin) = &cert.bin
+        {
+            ev = ev.with_actor_attribute(bin_key.clone(), bin.clone());
+        }
+        self.emit_audit(ev).await?;
+        Ok(cert)
+    }
+
+    /// Issues an NCALayer / OpenNCALayer desktop login challenge (`POST /auth/kz/ncalayer/challenge`).
+    #[cfg(feature = "kz")]
+    pub async fn kz_ncalayer_challenge(&self) -> Result<providers::kz::ncalayer::NcaLayerChallengeResponse, AuthError> {
+        let (cfg, _) =
+            self.kz_backend.as_ref().ok_or_else(|| AuthError::config("KZ EDS provider is not configured"))?;
+        if !cfg.enable_ncalayer {
+            return Err(AuthError::Forbidden("KZ NCALayer login is disabled".into()));
+        }
+        providers::kz::ncalayer::create_ncalayer_challenge(cfg, self.challenges.as_ref()).await
+    }
+
+    /// Verifies a signed NCALayer CMS response and issues a rotated session (`POST /auth/kz/ncalayer/verify`).
+    #[cfg(feature = "kz")]
+    #[tracing::instrument(skip_all)]
+    pub async fn kz_ncalayer_verify(
+        &self,
+        challenge_id: &str,
+        cms_b64: &str,
+        ctx: &RequestContext,
+    ) -> Result<IssuedSession, AuthError> {
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+
+        let (cfg, verifier) =
+            self.kz_backend.as_ref().ok_or_else(|| AuthError::config("KZ EDS provider is not configured"))?;
+        if !cfg.enable_ncalayer {
+            return Err(AuthError::Forbidden("KZ NCALayer login is disabled".into()));
+        }
+
+        let (user, cert, extra_attrs) = providers::kz::ncalayer::verify_ncalayer_cms(
+            cfg,
+            verifier.as_ref(),
+            self.challenges.as_ref(),
+            self.users.as_ref(),
+            self.audit.as_ref(),
+            self.config.require_durable_audit,
+            challenge_id,
+            cms_b64,
+            ctx,
+        )
+        .await?;
+
+        let issued = self
+            .issue_session(
+                &user,
+                AuthMethod::KzEds,
+                vec![Amr::KzEdsNcalayer],
+                format!("kz:iin:{}", cert.iin),
+                extra_attrs.clone(),
+                ctx,
+            )
+            .await?;
+
+        let mut ev = AuditEvent::new(AuditEventType::AuthKzEdsOk, AuditOutcome::Success)
+            .with_actor(Some(user.id), Some(user.username))
+            .with_method(AuthMethod::KzEds)
+            .with_session_id(issued.session.session_id.clone())
+            .with_ip(ctx.ip_addr.clone())
+            .with_detail("cert_serial", cert.cert_serial)
+            .with_detail("flow", "ncalayer");
+        for (k, v) in extra_attrs {
+            ev = ev.with_actor_attribute(k, v);
+        }
+        self.emit_audit_or_revoke_session(ev, &issued.session.session_id).await?;
+
+        Ok(issued)
+    }
+
+    /// Initiates an eGov Mobile QR login flow (`POST /auth/kz/egov-qr/init`).
+    #[cfg(feature = "kz")]
+    pub async fn kz_egov_qr_init(
+        &self,
+        mount_prefix: &str,
+    ) -> Result<providers::kz::egov_qr::EgovQrInitResponse, AuthError> {
+        let (cfg, _) =
+            self.kz_backend.as_ref().ok_or_else(|| AuthError::config("KZ EDS provider is not configured"))?;
+        if !cfg.enable_egov_qr {
+            return Err(AuthError::Forbidden("KZ eGov Mobile QR login is disabled".into()));
+        }
+        providers::kz::egov_qr::init_egov_qr(cfg, self.challenges.as_ref(), mount_prefix).await
+    }
+
+    /// Returns eGov Mobile QR metadata (`GET /auth/kz/egov-qr/{id}/meta`).
+    #[cfg(feature = "kz")]
+    pub async fn kz_egov_qr_meta(
+        &self,
+        session_id: &str,
+        mount_prefix: &str,
+    ) -> Result<providers::kz::egov_qr::EgovQrMetaResponse, AuthError> {
+        let (cfg, _) =
+            self.kz_backend.as_ref().ok_or_else(|| AuthError::config("KZ EDS provider is not configured"))?;
+        if !cfg.enable_egov_qr {
+            return Err(AuthError::Forbidden("KZ eGov Mobile QR login is disabled".into()));
+        }
+        providers::kz::egov_qr::get_egov_qr_meta(cfg, self.challenges.as_ref(), session_id, mount_prefix).await
+    }
+
+    /// Returns eGov Mobile QR `documentsToSign` payload (`GET /auth/kz/egov-qr/{id}/data`).
+    #[cfg(feature = "kz")]
+    pub async fn kz_egov_qr_data(
+        &self,
+        session_id: &str,
+    ) -> Result<providers::kz::egov_qr::EgovQrDataResponse, AuthError> {
+        let (cfg, _) =
+            self.kz_backend.as_ref().ok_or_else(|| AuthError::config("KZ EDS provider is not configured"))?;
+        if !cfg.enable_egov_qr {
+            return Err(AuthError::Forbidden("KZ eGov Mobile QR login is disabled".into()));
+        }
+        providers::kz::egov_qr::get_egov_qr_data(cfg, self.challenges.as_ref(), session_id).await
+    }
+
+    /// Receives and verifies signed CMS from eGov Mobile (`PUT /auth/kz/egov-qr/{id}/data`).
+    #[cfg(feature = "kz")]
+    #[tracing::instrument(skip_all)]
+    pub async fn kz_egov_qr_put_data(
+        &self,
+        session_id: &str,
+        body: providers::kz::egov_qr::EgovQrPutDataRequest,
+        ctx: &RequestContext,
+    ) -> Result<providers::kz::egov_qr::EgovQrStatus, AuthError> {
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+        let (cfg, verifier) =
+            self.kz_backend.as_ref().ok_or_else(|| AuthError::config("KZ EDS provider is not configured"))?;
+        if !cfg.enable_egov_qr {
+            return Err(AuthError::Forbidden("KZ eGov Mobile QR login is disabled".into()));
+        }
+        providers::kz::egov_qr::put_egov_qr_data(
+            cfg,
+            verifier.as_ref(),
+            self.challenges.as_ref(),
+            self.users.as_ref(),
+            self.audit.as_ref(),
+            self.config.require_durable_audit,
+            session_id,
+            body,
+            ctx,
+        )
+        .await
+    }
+
+    /// Returns current eGov Mobile QR session status (`GET /auth/kz/egov-qr/{id}/status`).
+    #[cfg(feature = "kz")]
+    pub async fn kz_egov_qr_status(
+        &self,
+        session_id: &str,
+    ) -> Result<providers::kz::egov_qr::EgovQrStatusResponse, AuthError> {
+        let (cfg, _) =
+            self.kz_backend.as_ref().ok_or_else(|| AuthError::config("KZ EDS provider is not configured"))?;
+        if !cfg.enable_egov_qr {
+            return Err(AuthError::Forbidden("KZ eGov Mobile QR login is disabled".into()));
+        }
+        providers::kz::egov_qr::get_egov_qr_status(self.challenges.as_ref(), session_id).await
+    }
+
+    /// Exchanges a verified eGov Mobile QR session + browser-bound `exchange_token` for a real session cookie.
+    #[cfg(feature = "kz")]
+    #[tracing::instrument(skip_all)]
+    pub async fn kz_egov_qr_exchange(
+        &self,
+        session_id: &str,
+        exchange_token: &str,
+        ctx: &RequestContext,
+    ) -> Result<IssuedSession, AuthError> {
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+        let (cfg, _) =
+            self.kz_backend.as_ref().ok_or_else(|| AuthError::config("KZ EDS provider is not configured"))?;
+        if !cfg.enable_egov_qr {
+            return Err(AuthError::Forbidden("KZ eGov Mobile QR login is disabled".into()));
+        }
+        let (user, cert, extra_attrs) = providers::kz::egov_qr::exchange_egov_qr(
+            cfg,
+            self.challenges.as_ref(),
+            self.users.as_ref(),
+            self.audit.as_ref(),
+            self.config.require_durable_audit,
+            session_id,
+            exchange_token,
+            ctx,
+        )
+        .await?;
+
+        let issued = self
+            .issue_session(
+                &user,
+                AuthMethod::KzEds,
+                vec![Amr::KzEdsEgovQr],
+                format!("kz:iin:{}", cert.iin),
+                extra_attrs.clone(),
+                ctx,
+            )
+            .await?;
+
+        let mut ev = AuditEvent::new(AuditEventType::AuthKzEdsOk, AuditOutcome::Success)
+            .with_actor(Some(user.id), Some(user.username))
+            .with_method(AuthMethod::KzEds)
+            .with_session_id(issued.session.session_id.clone())
+            .with_ip(ctx.ip_addr.clone())
+            .with_detail("cert_serial", cert.cert_serial)
+            .with_detail("flow", "egov_qr");
+        for (k, v) in extra_attrs {
+            ev = ev.with_actor_attribute(k, v);
+        }
+        self.emit_audit_or_revoke_session(ev, &issued.session.session_id).await?;
+
+        Ok(issued)
+    }
+}
+
+#[cfg(all(test, any(feature = "axum", feature = "kz")))]
+mod tests {
+    use super::normalize_mount_prefix;
+
+    #[test]
+    fn normalize_mount_prefix_handles_empty_root_and_double_slashes() {
+        assert_eq!(normalize_mount_prefix(""), "");
+        assert_eq!(normalize_mount_prefix("/"), "");
+        assert_eq!(normalize_mount_prefix("///"), "");
+        assert_eq!(normalize_mount_prefix("auth"), "/auth");
+        assert_eq!(normalize_mount_prefix("/auth/"), "/auth");
+        assert_eq!(normalize_mount_prefix("//auth"), "/auth");
+        assert_eq!(normalize_mount_prefix(" //auth/// "), "/auth");
+    }
+}

@@ -1,0 +1,937 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime, Timeouts};
+use serde_json::Value;
+use tokio_postgres::config::SslMode;
+use tokio_postgres::{Config as PgConfig, NoTls, Row};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+use crate::audit::{AuditEvent, AuditSink};
+use crate::crypto::now_unix_secs;
+use crate::error::AuthError;
+use crate::principal::{Principal, SessionRecord, UserRecord};
+use crate::store::{ChallengeRecord, ChallengeStore, SessionStore, UserStore};
+use crate::tls::build_rustls_client_config;
+
+/// Reference SQL migration (`migrations/0001_init_auth.sql`) embedded at compile time.
+pub const INIT_MIGRATION_SQL: &str = include_str!("../../migrations/0001_init_auth.sql");
+
+/// Advisory transaction lock key serializing concurrent replica `run_migrations()` calls.
+const MIGRATION_ADVISORY_LOCK_KEY: i64 = 78_945_612_301;
+
+/// PostgreSQL implementation of [`UserStore`], [`SessionStore`], [`ChallengeStore`],
+/// and durable append-only [`AuditSink`].
+#[derive(Clone)]
+pub struct PgAuthStore {
+    pool: Pool,
+}
+
+impl std::fmt::Debug for PgAuthStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgAuthStore").finish_non_exhaustive()
+    }
+}
+
+impl PgAuthStore {
+    /// Connects to PostgreSQL using a connection URL (`postgres://...`).
+    ///
+    /// Security invariants:
+    /// - When `use_tls == true`: rejects `sslmode=disable` in the URL and forces `SslMode::Require`
+    ///   (eliminating MITM plaintext downgrade under `tokio-postgres`'s default `SslMode::Prefer`).
+    /// - When `use_tls == false`: rejects `sslmode=require` in the URL to avoid misconfiguration.
+    /// - Configures pool `wait`/`create`/`recycle` timeouts with `Runtime::Tokio1` and a default
+    ///   10s TCP `connect_timeout`.
+    pub fn connect(
+        database_url: &str,
+        use_tls: bool,
+        extra_ca_pem: Option<&str>,
+        max_pool_size: usize,
+    ) -> Result<Self, AuthError> {
+        let mut pg_cfg: PgConfig =
+            database_url.parse().map_err(|e| AuthError::config_with_source("invalid PostgreSQL connection URL", e))?;
+
+        if pg_cfg.get_connect_timeout().is_none() {
+            pg_cfg.connect_timeout(Duration::from_secs(10));
+        }
+
+        let timeouts = Timeouts {
+            wait: Some(Duration::from_secs(5)),
+            create: Some(Duration::from_secs(10)),
+            recycle: Some(Duration::from_secs(5)),
+        };
+        let mgr_cfg = ManagerConfig { recycling_method: RecyclingMethod::Fast };
+
+        let pool = if use_tls {
+            if pg_cfg.get_ssl_mode() == SslMode::Disable {
+                return Err(AuthError::config(
+                    "PostgreSQL URL sets sslmode=disable while use_tls=true; refusing plaintext downgrade",
+                ));
+            }
+            // Upgrade default `SslMode::Prefer` to strict `SslMode::Require` so MITM cannot force plaintext.
+            pg_cfg.ssl_mode(SslMode::Require);
+            let rustls_cfg = build_rustls_client_config(extra_ca_pem)?;
+            let tls = MakeRustlsConnect::new(rustls_cfg);
+            let mgr = Manager::from_config(pg_cfg, tls, mgr_cfg);
+            Pool::builder(mgr)
+                .runtime(Runtime::Tokio1)
+                .timeouts(timeouts)
+                .max_size(max_pool_size.max(1))
+                .build()
+                .map_err(|e| AuthError::storage_with_source("failed to build PG TLS pool", e))?
+        } else {
+            if pg_cfg.get_ssl_mode() == SslMode::Require {
+                return Err(AuthError::config("PostgreSQL URL requires TLS (sslmode=require) while use_tls=false"));
+            }
+            let mgr = Manager::from_config(pg_cfg, NoTls, mgr_cfg);
+            Pool::builder(mgr)
+                .runtime(Runtime::Tokio1)
+                .timeouts(timeouts)
+                .max_size(max_pool_size.max(1))
+                .build()
+                .map_err(|e| AuthError::storage_with_source("failed to build PG pool", e))?
+        };
+        Ok(Self { pool })
+    }
+
+    /// Creates a `PgAuthStore` from an existing `deadpool_postgres::Pool`.
+    #[must_use]
+    pub fn from_pool(pool: Pool) -> Self {
+        Self { pool }
+    }
+
+    /// Applies the embedded `0001_init_auth.sql` schema migration idempotently inside a
+    /// transaction serialized with `pg_advisory_xact_lock` (safe for concurrent replica startups).
+    pub async fn run_migrations(&self) -> Result<(), AuthError> {
+        let mut client = self.pool.get().await.map_err(|e| AuthError::storage_with_source("pg pool error", e))?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_ADVISORY_LOCK_KEY]).await.map_err(map_pg_err)?;
+        tx.batch_execute(INIT_MIGRATION_SQL)
+            .await
+            .map_err(|e| AuthError::storage_with_source("pg migration failed", e))?;
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    async fn client(&self) -> Result<deadpool_postgres::Object, AuthError> {
+        self.pool.get().await.map_err(|e| AuthError::storage_with_source("pg pool error", e))
+    }
+}
+
+fn map_pg_err(e: tokio_postgres::Error) -> AuthError {
+    AuthError::storage_with_source(format!("postgres error: {e}"), e)
+}
+
+fn map_json_err(label: &str, e: serde_json::Error) -> AuthError {
+    AuthError::storage_with_source(format!("{label}: {e}"), e)
+}
+
+fn row_to_user(row: &Row) -> Result<UserRecord, AuthError> {
+    let groups_val: Value = row.try_get("groups_json").map_err(map_pg_err)?;
+    let roles_val: Value = row.try_get("roles_json").map_err(map_pg_err)?;
+    let attrs_val: Value = row.try_get("attrs_json").map_err(map_pg_err)?;
+    let rec_val: Value = row.try_get("recovery_hashes_json").map_err(map_pg_err)?;
+
+    let groups: BTreeSet<String> =
+        serde_json::from_value(groups_val).map_err(|e| map_json_err("corrupt groups_json", e))?;
+    let roles: BTreeSet<String> =
+        serde_json::from_value(roles_val).map_err(|e| map_json_err("corrupt roles_json", e))?;
+    let attributes: BTreeMap<String, String> =
+        serde_json::from_value(attrs_val).map_err(|e| map_json_err("corrupt attrs_json", e))?;
+    let recovery_hashes: Vec<String> =
+        serde_json::from_value(rec_val).map_err(|e| map_json_err("corrupt recovery_hashes_json", e))?;
+
+    let failed: i32 = row.try_get("failed_attempts").map_err(map_pg_err)?;
+    Ok(UserRecord {
+        id: row.try_get("id").map_err(map_pg_err)?,
+        username: row.try_get("username").map_err(map_pg_err)?,
+        email: row.try_get("email").map_err(map_pg_err)?,
+        display_name: row.try_get("display_name").map_err(map_pg_err)?,
+        password_hash: row.try_get("password_hash").map_err(map_pg_err)?,
+        external_provider: row.try_get("external_provider").map_err(map_pg_err)?,
+        external_sub: row.try_get("external_sub").map_err(map_pg_err)?,
+        groups,
+        roles,
+        attributes,
+        totp_secret_enc: row.try_get("totp_secret_enc").map_err(map_pg_err)?,
+        totp_enabled: row.try_get("totp_enabled").map_err(map_pg_err)?,
+        totp_last_step: row.try_get("totp_last_step").map_err(map_pg_err)?,
+        recovery_hashes,
+        disabled: row.try_get("disabled").map_err(map_pg_err)?,
+        failed_attempts: u32::try_from(failed).unwrap_or(0),
+        locked_until: row.try_get("locked_until").map_err(map_pg_err)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+    })
+}
+
+fn row_to_session(row: &Row) -> Result<SessionRecord, AuthError> {
+    let principal_val: Value = row.try_get("principal_json").map_err(map_pg_err)?;
+    let principal_snapshot: Principal =
+        serde_json::from_value(principal_val).map_err(|e| map_json_err("corrupt principal_json", e))?;
+    let session_attrs_val: Value = row.try_get("session_attrs_json").map_err(map_pg_err)?;
+    let session_attributes: BTreeMap<String, String> =
+        serde_json::from_value(session_attrs_val).map_err(|e| map_json_err("corrupt session_attrs_json", e))?;
+    Ok(SessionRecord {
+        session_id: row.try_get("id").map_err(map_pg_err)?,
+        token_hash: row.try_get("token_hash").map_err(map_pg_err)?,
+        user_id: row.try_get("user_id").map_err(map_pg_err)?,
+        principal_snapshot,
+        session_attributes,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+        last_seen_at: row.try_get("last_seen_at").map_err(map_pg_err)?,
+        idle_expires_at: row.try_get("idle_expires_at").map_err(map_pg_err)?,
+        absolute_expires_at: row.try_get("absolute_expires_at").map_err(map_pg_err)?,
+        revoked_at: row.try_get("revoked_at").map_err(map_pg_err)?,
+        ip_addr: row.try_get("ip_addr").map_err(map_pg_err)?,
+        user_agent: row.try_get("user_agent").map_err(map_pg_err)?,
+    })
+}
+
+macro_rules! user_select_cols {
+    () => {
+        "id, username, email, display_name, password_hash, external_provider, external_sub, \
+         groups_json, roles_json, attrs_json, totp_secret_enc, totp_enabled, totp_last_step, \
+         recovery_hashes_json, disabled, failed_attempts, locked_until, created_at, updated_at"
+    };
+}
+
+#[async_trait]
+impl UserStore for PgAuthStore {
+    async fn find_by_id(&self, user_id: &str) -> Result<Option<UserRecord>, AuthError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(concat!("SELECT ", user_select_cols!(), " FROM auth_users WHERE id = $1"), &[&user_id])
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_user).transpose()
+    }
+
+    async fn find_by_username(&self, username: &str) -> Result<Option<UserRecord>, AuthError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                concat!("SELECT ", user_select_cols!(), " FROM auth_users WHERE LOWER(username) = LOWER($1)"),
+                &[&username],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_user).transpose()
+    }
+
+    async fn find_by_external_sub(&self, provider: &str, sub: &str) -> Result<Option<UserRecord>, AuthError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                concat!(
+                    "SELECT ",
+                    user_select_cols!(),
+                    " FROM auth_users WHERE external_provider = $1 AND external_sub = $2"
+                ),
+                &[&provider, &sub],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_user).transpose()
+    }
+
+    async fn find_by_attribute(&self, key: &str, value: &str) -> Result<Option<UserRecord>, AuthError> {
+        let client = self.client().await?;
+        // Uses GIN-indexable JSONB containment `@>`; LIMIT 2 enforces fail-closed uniqueness.
+        let mut needle = serde_json::Map::new();
+        needle.insert(key.to_owned(), Value::String(value.to_owned()));
+        let needle_val = Value::Object(needle);
+        let rows = client
+            .query(
+                concat!("SELECT ", user_select_cols!(), " FROM auth_users WHERE attrs_json @> $1 LIMIT 2"),
+                &[&needle_val],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        if rows.len() > 1 {
+            return Err(AuthError::storage(format!("ambiguous user lookup: multiple users match attribute '{key}'")));
+        }
+        rows.first().map(row_to_user).transpose()
+    }
+
+    async fn create_user(&self, user: UserRecord) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let groups = serde_json::to_value(&user.groups).map_err(|e| map_json_err("serialize groups", e))?;
+        let roles = serde_json::to_value(&user.roles).map_err(|e| map_json_err("serialize roles", e))?;
+        let attrs = serde_json::to_value(&user.attributes).map_err(|e| map_json_err("serialize attrs", e))?;
+        let rec = serde_json::to_value(&user.recovery_hashes).map_err(|e| map_json_err("serialize recovery", e))?;
+        let failed = i32::try_from(user.failed_attempts).unwrap_or(i32::MAX);
+
+        client
+            .execute(
+                "INSERT INTO auth_users (
+                    id, username, email, display_name, password_hash, external_provider, external_sub,
+                    groups_json, roles_json, attrs_json, totp_secret_enc, totp_enabled, totp_last_step,
+                    recovery_hashes_json, disabled, failed_attempts, locked_until, created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
+                &[
+                    &user.id,
+                    &user.username,
+                    &user.email,
+                    &user.display_name,
+                    &user.password_hash,
+                    &user.external_provider,
+                    &user.external_sub,
+                    &groups,
+                    &roles,
+                    &attrs,
+                    &user.totp_secret_enc,
+                    &user.totp_enabled,
+                    &user.totp_last_step,
+                    &rec,
+                    &user.disabled,
+                    &failed,
+                    &user.locked_until,
+                    &user.created_at,
+                    &user.updated_at,
+                ],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    async fn update_user(&self, user: UserRecord) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let groups = serde_json::to_value(&user.groups).map_err(|e| map_json_err("serialize groups", e))?;
+        let roles = serde_json::to_value(&user.roles).map_err(|e| map_json_err("serialize roles", e))?;
+        let attrs = serde_json::to_value(&user.attributes).map_err(|e| map_json_err("serialize attrs", e))?;
+        let rec = serde_json::to_value(&user.recovery_hashes).map_err(|e| map_json_err("serialize recovery", e))?;
+        let failed = i32::try_from(user.failed_attempts).unwrap_or(i32::MAX);
+        let now = now_unix_secs();
+
+        let rows = client
+            .execute(
+                "UPDATE auth_users SET
+                    username=$2, email=$3, display_name=$4, password_hash=$5,
+                    external_provider=$6, external_sub=$7, groups_json=$8, roles_json=$9,
+                    attrs_json=$10, totp_secret_enc=$11, totp_enabled=$12, totp_last_step=$13,
+                    recovery_hashes_json=$14, disabled=$15, failed_attempts=$16, locked_until=$17,
+                    updated_at=$18
+                 WHERE id = $1",
+                &[
+                    &user.id,
+                    &user.username,
+                    &user.email,
+                    &user.display_name,
+                    &user.password_hash,
+                    &user.external_provider,
+                    &user.external_sub,
+                    &groups,
+                    &roles,
+                    &attrs,
+                    &user.totp_secret_enc,
+                    &user.totp_enabled,
+                    &user.totp_last_step,
+                    &rec,
+                    &user.disabled,
+                    &failed,
+                    &user.locked_until,
+                    &now,
+                ],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        if rows == 0 {
+            return Err(AuthError::storage(format!("user not found: {}", user.id)));
+        }
+        Ok(())
+    }
+
+    async fn set_user_disabled(&self, user_id: &str, disabled: bool) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let now = now_unix_secs();
+        let rows = client
+            .execute("UPDATE auth_users SET disabled = $2, updated_at = $3 WHERE id = $1", &[&user_id, &disabled, &now])
+            .await
+            .map_err(map_pg_err)?;
+        if rows == 0 {
+            return Err(AuthError::storage(format!("user not found: {user_id}")));
+        }
+        Ok(())
+    }
+
+    async fn update_user_roles_groups_attrs(
+        &self,
+        user_id: &str,
+        roles: BTreeSet<String>,
+        groups: BTreeSet<String>,
+        attributes: BTreeMap<String, String>,
+    ) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let roles_val = serde_json::to_value(&roles).map_err(|e| map_json_err("serialize roles", e))?;
+        let groups_val = serde_json::to_value(&groups).map_err(|e| map_json_err("serialize groups", e))?;
+        let attrs_val = serde_json::to_value(&attributes).map_err(|e| map_json_err("serialize attrs", e))?;
+        let now = now_unix_secs();
+        let rows = client
+            .execute(
+                "UPDATE auth_users SET roles_json = $2, groups_json = $3, attrs_json = $4, updated_at = $5 WHERE id = $1",
+                &[&user_id, &roles_val, &groups_val, &attrs_val, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        if rows == 0 {
+            return Err(AuthError::storage(format!("user not found: {user_id}")));
+        }
+        Ok(())
+    }
+
+    async fn sync_external_profile(
+        &self,
+        user_id: &str,
+        display_name: Option<String>,
+        email: Option<String>,
+        groups: BTreeSet<String>,
+        managed_attr_keys: &[String],
+        attributes: BTreeMap<String, String>,
+    ) -> Result<Option<UserRecord>, AuthError> {
+        let client = self.client().await?;
+        let groups_val = serde_json::to_value(&groups).map_err(|e| map_json_err("serialize groups", e))?;
+        let attrs_val = serde_json::to_value(&attributes).map_err(|e| map_json_err("serialize attrs", e))?;
+        let now = now_unix_secs();
+
+        let row = client
+            .query_opt(
+                concat!(
+                    "UPDATE auth_users
+                     SET display_name = COALESCE($2, display_name),
+                         email = COALESCE($3, email),
+                         groups_json = $4,
+                         attrs_json = (attrs_json - $5::text[]) || $6,
+                         updated_at = $7
+                     WHERE id = $1 AND disabled = FALSE
+                     RETURNING ",
+                    user_select_cols!()
+                ),
+                &[&user_id, &display_name, &email, &groups_val, &managed_attr_keys, &attrs_val, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_user).transpose()
+    }
+
+    async fn update_password_hash(&self, user_id: &str, password_hash: String) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let now = now_unix_secs();
+        let rows = client
+            .execute(
+                "UPDATE auth_users SET password_hash = $2, updated_at = $3 WHERE id = $1",
+                &[&user_id, &password_hash, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        if rows == 0 {
+            return Err(AuthError::storage(format!("user not found: {user_id}")));
+        }
+        Ok(())
+    }
+
+    async fn record_login_failure(
+        &self,
+        user_id: &str,
+        now_unix: i64,
+        max_attempts: u32,
+        lockout_secs: i64,
+    ) -> Result<(u32, Option<i64>), AuthError> {
+        let client = self.client().await?;
+        let max_i32 = i32::try_from(max_attempts).unwrap_or(i32::MAX);
+        let lock_until = now_unix.saturating_add(lockout_secs);
+        let row = client
+            .query_one(
+                "UPDATE auth_users
+                 SET failed_attempts = CASE
+                         WHEN locked_until IS NOT NULL AND locked_until <= $2 THEN 1
+                         ELSE LEAST(failed_attempts, 2147483646) + 1
+                     END,
+                     locked_until = CASE
+                         WHEN $3 > 0 AND (
+                             CASE WHEN locked_until IS NOT NULL AND locked_until <= $2 THEN 1 ELSE LEAST(failed_attempts, 2147483646) + 1 END
+                         ) >= $3 THEN $4
+                         WHEN locked_until IS NOT NULL AND locked_until <= $2 THEN NULL
+                         ELSE locked_until
+                     END,
+                     updated_at = $2
+                 WHERE id = $1
+                 RETURNING failed_attempts, locked_until",
+                &[&user_id, &now_unix, &max_i32, &lock_until],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        let count: i32 = row.try_get(0).map_err(map_pg_err)?;
+        let locked: Option<i64> = row.try_get(1).map_err(map_pg_err)?;
+        Ok((u32::try_from(count).unwrap_or(0), locked))
+    }
+
+    async fn reset_login_failures(&self, user_id: &str) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let now = now_unix_secs();
+        client
+            .execute(
+                "UPDATE auth_users SET failed_attempts = 0, locked_until = NULL, updated_at = $2 WHERE id = $1",
+                &[&user_id, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    async fn set_totp_secret(&self, user_id: &str, encrypted_blob: String) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let now = now_unix_secs();
+        let rows = client
+            .execute(
+                "UPDATE auth_users SET totp_secret_enc = $2, updated_at = $3 WHERE id = $1",
+                &[&user_id, &encrypted_blob, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        if rows == 0 {
+            return Err(AuthError::storage(format!("user not found: {user_id}")));
+        }
+        Ok(())
+    }
+
+    async fn enable_totp(&self, user_id: &str, enabled: bool) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let now = now_unix_secs();
+        let rows = client
+            .execute(
+                "UPDATE auth_users SET totp_enabled = $2, updated_at = $3 WHERE id = $1",
+                &[&user_id, &enabled, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        if rows == 0 {
+            return Err(AuthError::storage(format!("user not found: {user_id}")));
+        }
+        Ok(())
+    }
+
+    async fn commit_totp_enrollment(
+        &self,
+        user_id: &str,
+        encrypted_secret: String,
+        recovery_hashes: Vec<String>,
+        verified_step: i64,
+    ) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let now = now_unix_secs();
+        let rec_val = serde_json::to_value(&recovery_hashes).map_err(|e| map_json_err("serialize recovery", e))?;
+        let rows = client
+            .execute(
+                "UPDATE auth_users
+                 SET totp_secret_enc = $2,
+                     recovery_hashes_json = $3,
+                     totp_last_step = GREATEST(COALESCE(totp_last_step, $4), $4),
+                     totp_enabled = TRUE,
+                     updated_at = $5
+                 WHERE id = $1",
+                &[&user_id, &encrypted_secret, &rec_val, &verified_step, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        if rows == 0 {
+            return Err(AuthError::storage(format!("user not found: {user_id}")));
+        }
+        Ok(())
+    }
+
+    async fn update_totp_last_step(&self, user_id: &str, step: i64) -> Result<bool, AuthError> {
+        let client = self.client().await?;
+        let now = now_unix_secs();
+        let rows = client
+            .execute(
+                "UPDATE auth_users
+                 SET totp_last_step = $2, updated_at = $3
+                 WHERE id = $1 AND (totp_last_step IS NULL OR totp_last_step < $2)",
+                &[&user_id, &step, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(rows == 1)
+    }
+
+    async fn replace_recovery_hashes(&self, user_id: &str, hashes: Vec<String>) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let now = now_unix_secs();
+        let val = serde_json::to_value(&hashes).map_err(|e| map_json_err("serialize recovery", e))?;
+        let rows = client
+            .execute(
+                "UPDATE auth_users SET recovery_hashes_json = $2, updated_at = $3 WHERE id = $1",
+                &[&user_id, &val, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        if rows == 0 {
+            return Err(AuthError::storage(format!("user not found: {user_id}")));
+        }
+        Ok(())
+    }
+
+    async fn consume_recovery_hash(&self, user_id: &str, hash_entry: &str) -> Result<bool, AuthError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        let row = tx
+            .query_opt("SELECT recovery_hashes_json FROM auth_users WHERE id = $1 FOR UPDATE", &[&user_id])
+            .await
+            .map_err(map_pg_err)?;
+        let Some(row) = row else {
+            tx.rollback().await.map_err(map_pg_err)?;
+            return Err(AuthError::storage(format!("user not found: {user_id}")));
+        };
+        let raw_hashes: Value = row.try_get(0).map_err(map_pg_err)?;
+        let mut hashes: Vec<String> =
+            serde_json::from_value(raw_hashes).map_err(|e| map_json_err("corrupt recovery_hashes_json", e))?;
+        let Some(pos) = hashes.iter().position(|h| h == hash_entry) else {
+            tx.rollback().await.map_err(map_pg_err)?;
+            return Ok(false);
+        };
+        hashes.remove(pos);
+        let new_val = serde_json::to_value(&hashes).map_err(|e| map_json_err("serialize recovery", e))?;
+        let now = now_unix_secs();
+        tx.execute(
+            "UPDATE auth_users SET recovery_hashes_json = $2, updated_at = $3 WHERE id = $1",
+            &[&user_id, &new_val, &now],
+        )
+        .await
+        .map_err(map_pg_err)?;
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(true)
+    }
+}
+
+#[async_trait]
+impl SessionStore for PgAuthStore {
+    async fn create_session(&self, session: SessionRecord) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let principal_json =
+            serde_json::to_value(&session.principal_snapshot).map_err(|e| map_json_err("serialize principal", e))?;
+        let session_attrs_json = serde_json::to_value(&session.session_attributes)
+            .map_err(|e| map_json_err("serialize session_attrs", e))?;
+        client
+            .execute(
+                "INSERT INTO auth_sessions (
+                    id, token_hash, user_id, principal_json, session_attrs_json, ip_addr, user_agent,
+                    created_at, last_seen_at, idle_expires_at, absolute_expires_at, revoked_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                &[
+                    &session.session_id,
+                    &session.token_hash,
+                    &session.user_id,
+                    &principal_json,
+                    &session_attrs_json,
+                    &session.ip_addr,
+                    &session.user_agent,
+                    &session.created_at,
+                    &session.last_seen_at,
+                    &session.idle_expires_at,
+                    &session.absolute_expires_at,
+                    &session.revoked_at,
+                ],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    async fn find_by_token_hash(&self, token_hash: &str) -> Result<Option<SessionRecord>, AuthError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT id, token_hash, user_id, principal_json, session_attrs_json, ip_addr, user_agent,
+                        created_at, last_seen_at, idle_expires_at, absolute_expires_at, revoked_at
+                 FROM auth_sessions WHERE token_hash = $1",
+                &[&token_hash],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_session).transpose()
+    }
+
+    async fn touch_session(
+        &self,
+        session_id: &str,
+        last_seen_at: i64,
+        idle_expires_at: i64,
+    ) -> Result<bool, AuthError> {
+        let client = self.client().await?;
+        let rows = client
+            .execute(
+                "UPDATE auth_sessions
+                 SET last_seen_at = $2,
+                     idle_expires_at = $3,
+                     principal_json = jsonb_set(principal_json, '{expires_at}', to_jsonb(LEAST($3::bigint, absolute_expires_at)))
+                 WHERE id = $1
+                   AND revoked_at IS NULL
+                   AND idle_expires_at > $2
+                   AND absolute_expires_at > $2",
+                &[&session_id, &last_seen_at, &idle_expires_at],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(rows == 1)
+    }
+
+    async fn revoke_session(&self, session_id: &str, revoked_at: i64) -> Result<bool, AuthError> {
+        let client = self.client().await?;
+        let rows = client
+            .execute(
+                "UPDATE auth_sessions SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL",
+                &[&session_id, &revoked_at],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(rows == 1)
+    }
+
+    async fn revoke_active_user_session(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        now_unix: i64,
+    ) -> Result<bool, AuthError> {
+        let client = self.client().await?;
+        let rows = client
+            .execute(
+                "UPDATE auth_sessions
+                 SET revoked_at = $3
+                 WHERE id = $1
+                   AND user_id = $2
+                   AND revoked_at IS NULL
+                   AND idle_expires_at > $3
+                   AND absolute_expires_at > $3",
+                &[&session_id, &user_id, &now_unix],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(rows == 1)
+    }
+
+    async fn revoke_all_user_sessions(&self, user_id: &str, revoked_at: i64) -> Result<u64, AuthError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "UPDATE auth_sessions SET revoked_at = $2 WHERE user_id = $1 AND revoked_at IS NULL",
+                &[&user_id, &revoked_at],
+            )
+            .await
+            .map_err(map_pg_err)
+    }
+
+    async fn purge_expired(&self, now_unix: i64) -> Result<u64, AuthError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "DELETE FROM auth_sessions
+                 WHERE revoked_at IS NOT NULL OR idle_expires_at <= $1 OR absolute_expires_at <= $1",
+                &[&now_unix],
+            )
+            .await
+            .map_err(map_pg_err)
+    }
+}
+
+#[async_trait]
+impl ChallengeStore for PgAuthStore {
+    async fn put_challenge(
+        &self,
+        id: &str,
+        kind: &str,
+        status: &str,
+        payload: Value,
+        expires_at: i64,
+    ) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "INSERT INTO auth_challenges (id, kind, status, attempts, payload_json, expires_at)
+                 VALUES ($1, $2, $3, 0, $4, $5)
+                 ON CONFLICT (id) DO UPDATE
+                     SET kind = EXCLUDED.kind,
+                         status = EXCLUDED.status,
+                         attempts = 0,
+                         payload_json = EXCLUDED.payload_json,
+                         expires_at = EXCLUDED.expires_at",
+                &[&id, &kind, &status, &payload, &expires_at],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    async fn get_challenge(&self, id: &str, kind: &str) -> Result<Option<ChallengeRecord>, AuthError> {
+        let client = self.client().await?;
+        let now = now_unix_secs();
+        let row = client
+            .query_opt(
+                "SELECT payload_json, status, attempts, expires_at
+                 FROM auth_challenges
+                 WHERE id = $1 AND kind = $2 AND expires_at > $3",
+                &[&id, &kind, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        row.map(|r| {
+            let attempts_i32: i32 = r.try_get(2).map_err(map_pg_err)?;
+            Ok(ChallengeRecord {
+                payload: r.try_get(0).map_err(map_pg_err)?,
+                status: r.try_get(1).map_err(map_pg_err)?,
+                attempts: u32::try_from(attempts_i32).unwrap_or(0),
+                expires_at: r.try_get(3).map_err(map_pg_err)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn consume_challenge_once(&self, id: &str, kind: &str) -> Result<Option<Value>, AuthError> {
+        let client = self.client().await?;
+        let now = now_unix_secs();
+        let row = client
+            .query_opt(
+                "DELETE FROM auth_challenges
+                 WHERE id = $1 AND kind = $2 AND expires_at > $3
+                 RETURNING payload_json",
+                &[&id, &kind, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        row.map(|r| r.try_get(0).map_err(map_pg_err)).transpose()
+    }
+
+    async fn transition_challenge_status(
+        &self,
+        id: &str,
+        kind: &str,
+        expected_status: &str,
+        new_status: &str,
+        payload: Value,
+    ) -> Result<bool, AuthError> {
+        let client = self.client().await?;
+        let now = now_unix_secs();
+        let n = client
+            .execute(
+                "UPDATE auth_challenges
+                 SET status = $4, payload_json = $5
+                 WHERE id = $1 AND kind = $2 AND status = $3 AND expires_at > $6",
+                &[&id, &kind, &expected_status, &new_status, &payload, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(n == 1)
+    }
+
+    async fn increment_challenge_attempts(
+        &self,
+        id: &str,
+        kind: &str,
+        max_attempts: u32,
+    ) -> Result<Option<(Value, u32)>, AuthError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        let now = now_unix_secs();
+        let row = tx
+            .query_opt(
+                "SELECT payload_json, attempts
+                 FROM auth_challenges
+                 WHERE id = $1 AND kind = $2 AND expires_at > $3
+                 FOR UPDATE",
+                &[&id, &kind, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        let Some(row) = row else {
+            tx.rollback().await.map_err(map_pg_err)?;
+            return Ok(None);
+        };
+        let payload: Value = row.try_get(0).map_err(map_pg_err)?;
+        let current_i32: i32 = row.try_get(1).map_err(map_pg_err)?;
+        let current = u32::try_from(current_i32).unwrap_or(0);
+        if max_attempts > 0 && current >= max_attempts {
+            tx.execute("DELETE FROM auth_challenges WHERE id = $1", &[&id]).await.map_err(map_pg_err)?;
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(None);
+        }
+        let next = current.saturating_add(1);
+        let next_i32 = i32::try_from(next).unwrap_or(i32::MAX);
+        if max_attempts > 0 && next >= max_attempts {
+            tx.execute("DELETE FROM auth_challenges WHERE id = $1", &[&id]).await.map_err(map_pg_err)?;
+        } else {
+            tx.execute("UPDATE auth_challenges SET attempts = $2 WHERE id = $1", &[&id, &next_i32])
+                .await
+                .map_err(map_pg_err)?;
+        }
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(Some((payload, next)))
+    }
+
+    async fn purge_expired(&self, now_unix: i64) -> Result<u64, AuthError> {
+        let client = self.client().await?;
+        client.execute("DELETE FROM auth_challenges WHERE expires_at <= $1", &[&now_unix]).await.map_err(map_pg_err)
+    }
+}
+
+#[async_trait]
+impl AuditSink for PgAuthStore {
+    async fn emit(&self, event: AuditEvent) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let severity = i16::from(event.severity);
+        let event_type = event.event_type.event_id();
+        let outcome = event.outcome.as_str();
+        let auth_method = event.auth_method.map(|m| m.as_str());
+        let actor_attrs =
+            serde_json::to_value(&event.actor_attributes).map_err(|e| map_json_err("serialize actor_attrs", e))?;
+        let details = serde_json::to_value(&event.details).map_err(|e| map_json_err("serialize details", e))?;
+
+        client
+            .execute(
+                "INSERT INTO auth_audit_log (
+                    ts_ms, event_type, severity, outcome, actor_user_id, actor_username,
+                    actor_attrs_json, auth_method, session_id, ip_addr, reason, details_json
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                &[
+                    &event.timestamp_ms,
+                    &event_type,
+                    &severity,
+                    &outcome,
+                    &event.actor_user_id,
+                    &event.actor_username,
+                    &actor_attrs,
+                    &auth_method,
+                    &event.session_id,
+                    &event.ip_addr,
+                    &event.reason,
+                    &details,
+                ],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::*;
+
+    #[test]
+    fn connect_rejects_tls_downgrade_and_mismatched_sslmode() {
+        let err = PgAuthStore::connect("postgres://user:pass@localhost/db?sslmode=disable", true, None, 4).unwrap_err();
+        assert_matches!(err, AuthError::Config { .. });
+
+        let err2 =
+            PgAuthStore::connect("postgres://user:pass@localhost/db?sslmode=require", false, None, 4).unwrap_err();
+        assert_matches!(err2, AuthError::Config { .. });
+
+        // Default URL (no sslmode) with use_tls=true upgrades to SslMode::Require cleanly.
+        assert!(PgAuthStore::connect("postgres://user:pass@localhost/db", true, None, 4).is_ok());
+        assert!(PgAuthStore::connect("postgres://user:pass@localhost/db", false, None, 4).is_ok());
+    }
+}
