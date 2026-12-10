@@ -1,0 +1,61 @@
+name: Bug report
+description: Report a bug, unexpected rejection, or regression in unbatch-auth
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! For security vulnerabilities, please follow [SECURITY.md](https://github.com/unbatch/unbatch-auth/blob/main/SECURITY.md) instead of opening a public issue.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Core (AuthService / sessions / rate limiting / stores)
+        - Local password auth (Argon2id)
+        - TOTP / MFA & recovery codes
+        - OIDC Relying Party
+        - LDAP / Active Directory
+        - SIEM Audit (CEF / Syslog / sinks)
+        - Axum HTTP router / CSRF / extractors
+        - PostgreSQL store (PgAuthStore / migrations)
+        - KZ NCA EDS (NCALayer / eGov QR / OpenNCALayer / NCANode)
+        - Kalkan worker (unbatch-kalkan-worker)
+        - Fuzzing / CI / Packaging
+        - Documentation / Examples
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version, Enabled Features & Environment
+      description: Crate version or commit SHA, enabled Cargo features, Rust version (`rustc --version`), OS, and CPU architecture.
+      placeholder: "unbatch-auth 0.1.0 (abc1234), features=[local,oidc,cef,axum], rustc 1.100, Linux x86_64"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal Rust test, HTTP request, or configuration snippet reproducing the issue.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or error output
+      description: Paste any error messages, RFC 7807 responses, or stack traces (redact all tokens, passwords, and private keys).
+      render: text

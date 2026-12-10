@@ -1,0 +1,17 @@
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    ignore:
+      # Intentionally pinned to workspace MSRV (rust-version = "1.100");
+      # dtolnay/rust-toolchain also pre-creates nonexistent future version tags.
+      - dependency-name: "dtolnay/rust-toolchain"

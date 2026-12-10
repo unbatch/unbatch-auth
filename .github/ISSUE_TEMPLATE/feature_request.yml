@@ -1,0 +1,41 @@
+name: Feature request
+description: Propose a new authentication capability, provider enhancement, or operational improvement
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Area
+      options:
+        - Core / Sessions / Step-Up
+        - Identity Providers (Local / TOTP / OIDC / LDAP)
+        - KZ NCA EDS / Verifier Backends
+        - HTTP / Axum Integration
+        - Storage Backends (PostgreSQL / Store Traits)
+        - SIEM Audit (CEF / Syslog / Sinks)
+        - Docs / Examples / Tooling
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What authentication or integration requirement are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the API, feature flag, or behavior you would like to see while preserving the product- and country-agnostic core.
+    validations:
+      required: true
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Security & compatibility constraints
+      description: Compliance requirements, zero-copyleft considerations, or backward-compatibility notes (optional).
