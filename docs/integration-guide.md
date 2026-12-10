@@ -21,10 +21,95 @@ purely at the application integration layer.
   [dependencies]
   unbatch-auth = { version = "0.1", features = ["local", "oidc", "ldap", "totp", "cef", "kz", "axum", "postgres"] }
   ```
+- **Dev-dependencies for offline KZ EDS tests (`MockKzVerifier`):**
+  ```toml
+  [dev-dependencies]
+  unbatch-auth = { version = "0.1", features = ["kz", "test-utils"] }
+  ```
+  > Never enable `test-utils` in production builds; `MockKzVerifier` performs zero cryptographic verification.
 
 ---
 
-## 2. Optional Application-Side Attributes (`iin` / `bin` / Custom Claims)
+## 2. Fail-Fast Startup (`AuthConfig::validate` & `AuthService::try_new`)
+
+Always construct [`AuthService`](../crates/unbatch-auth/src/lib.rs) via `AuthService::try_new`, which invokes
+`AuthConfig::validate()` to reject invalid timeouts, malformed cookie parameters, or empty issuers at boot:
+
+```rust
+use std::sync::Arc;
+use unbatch_auth::{
+    AuditSink, AuthConfig, AuthService, ChallengeStore, MemoryAuditSink, MemoryAuthStore,
+    SessionConfig, SessionStore, UserStore,
+};
+
+let auth_cfg = AuthConfig::default()
+    .with_session(SessionConfig::default().with_timeouts(1_800, 43_200))
+    .with_require_durable_audit(true)
+    .with_enforce_local_mfa_for_oidc(false);
+
+auth_cfg.validate()?;
+
+let store = Arc::new(MemoryAuthStore::new());
+let audit: Arc<dyn AuditSink> = Arc::new(MemoryAuditSink::new());
+let service = Arc::new(AuthService::try_new(
+    auth_cfg,
+    Arc::clone(&store) as Arc<dyn UserStore>,
+    Arc::clone(&store) as Arc<dyn SessionStore>,
+    Arc::clone(&store) as Arc<dyn ChallengeStore>,
+    audit,
+)?);
+```
+
+---
+
+## 3. Mounting the Axum Router, Client IP Extraction & OIDC Browser Redirects
+
+Configure `AuthHttpConfig` explicitly with `allowed_origins`, `ClientIpSource` matching your network
+topology, and optional OIDC browser redirects for SPA login/MFA flows:
+
+```rust
+use std::net::SocketAddr;
+use axum::Router;
+use unbatch_auth::http_axum::{
+    AuthHttpConfig, AuthHttpState, ClientIpSource, csrf_middleware, mount_auth_routes,
+};
+
+let http_cfg = AuthHttpConfig::new()
+    .with_allowed_origins(["https://app.example.com"])
+    // Direct connection: ClientIpSource::PeerAddr (requires `into_make_service_with_connect_info::<SocketAddr>()`).
+    // Behind 1 trusted nginx/Envoy proxy: ClientIpSource::TrustedProxyHops(1).
+    // Behind a proxy-overwritten header: ClientIpSource::SingleHeader("x-real-ip".into()).
+    .with_client_ip_source(ClientIpSource::TrustedProxyHops(1))
+    .with_oidc_mfa_redirect_path(Some("/mfa".into()))
+    .with_oidc_error_redirect_path(Some("/login".into()))
+    .with_default_post_login_redirect("/dashboard");
+
+let state = AuthHttpState::new(service, http_cfg);
+let app: Router = mount_auth_routes(Router::new(), "/auth")
+    // Protect host state-changing API routes with the same CSRF policy:
+    .layer(axum::middleware::from_fn_with_state(state.clone(), csrf_middleware::<AuthHttpState>))
+    .with_state(state);
+```
+
+See [`crates/unbatch-auth/examples/axum_server.rs`](../crates/unbatch-auth/examples/axum_server.rs)
+for a runnable server and [`docs/http-api.md`](http-api.md) for every `/auth/*` endpoint.
+
+### OIDC RP-Initiated Logout
+
+When an OIDC IdP publishes `end_session_endpoint` in discovery metadata, build the logout redirect URL with:
+
+```rust
+if let Some(logout_url) = service
+    .build_oidc_logout_url("keycloak", None, Some("https://app.example.com/logged-out"))
+    .await?
+{
+    // Redirect browser to `logout_url` after revoking the local session via `service.logout(...)`.
+}
+```
+
+---
+
+## 4. Optional Application-Side Attributes (`iin` / `bin` / Custom Claims)
 
 Rather than forcing every global `unbatch-auth` consumer to carry regional fields,
 an application that needs `iin`/`bin` opts in via configuration and wraps `Principal` in its own type:
@@ -79,7 +164,7 @@ regional columns in the core schema.
 
 ---
 
-## 3. Fail-Closed Authorization Mapping: `Principal` -> `AccessScope`
+## 5. Fail-Closed Authorization Mapping: `Principal` -> `AccessScope`
 
 Map `Principal` to your application's `AccessScope` in a pure, fail-closed function:
 by default a user receives an **empty** allowlist (never `unrestricted`).
@@ -122,11 +207,10 @@ See also the runnable example in [`crates/unbatch-auth/examples/app_integration.
 
 ---
 
-## 4. Step-Up Authentication Policy
+## 6. Step-Up Authentication & Document Signature Verification
 
-For privileged actions (admin operations, SSH/RDP/DB elevation, high-value approvals), enforce a
-recency gate over `Principal::amr` / `Principal::amr_verified_at` and use `AuthService::step_up_totp`
-or `AuthService::step_up_kz_ncalayer` to elevate an existing session atomically:
+For privileged actions (admin operations, high-value approvals, session elevation), enforce a
+recency gate over `Principal::amr` / `Principal::amr_verified_at`:
 
 ```rust
 use unbatch_auth::{Amr, AuthError, Principal};
@@ -143,3 +227,22 @@ pub fn require_step_up_auth(principal: &Principal, now_unix: i64) -> Result<(), 
     }
 }
 ```
+
+Elevate an existing authenticated session atomically (revoking the old session and updating `amr_verified_at`):
+
+- **TOTP / Recovery Code Step-Up (`feature = "totp"`):**
+  ```rust
+  let elevated = service.step_up_totp(&current_principal, &totp_code, &ctx).await?;
+  ```
+- **KZ NCA EDS NCALayer Step-Up (`feature = "kz"`):**
+  ```rust
+  let elevated = service
+      .step_up_kz_ncalayer(&current_principal, &challenge_id, &cms_b64, &ctx)
+      .await?;
+  ```
+- **Detached/Attached Document Signing Verification (`feature = "kz"`, `SignOnly` policy, no session issued):**
+  ```rust
+  let verified_cert = service
+      .verify_kz_document_signature(&cms_b64, document_bytes, &ctx)
+      .await?;
+  ```

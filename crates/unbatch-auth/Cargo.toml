@@ -77,6 +77,10 @@ workspace = true
 name = "app_integration"
 required-features = ["local"]
 
+[[example]]
+name = "axum_server"
+required-features = ["local", "cef", "axum"]
+
 [[test]]
 name = "security_kz"
 required-features = ["kz", "test-utils"]
