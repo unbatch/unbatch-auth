@@ -47,7 +47,7 @@ uuid.workspace = true
 
 # Optional provider & integration dependencies
 argon2 = { version = "0.5", features = ["std"], optional = true }
-sha1 = { version = "0.10", optional = true }
+sha1 = { version = "0.11", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"], optional = true }
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"], optional = true }
 url = { version = "2", optional = true }
