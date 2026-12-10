@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::DefaultBodyLimit;
-#[cfg(any(feature = "oidc", feature = "kz"))]
+#[cfg(any(feature = "oidc", feature = "kz", feature = "api-tokens"))]
 use axum::extract::Path;
 #[cfg(feature = "oidc")]
 use axum::extract::Query;
-#[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "kz"))]
+#[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "kz", feature = "api-tokens"))]
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, FromRef, FromRequestParts, Request, State};
 #[cfg(feature = "oidc")]
@@ -22,24 +22,44 @@ use axum::middleware::{self, Next};
 #[cfg(feature = "oidc")]
 use axum::response::Redirect;
 use axum::response::{IntoResponse, Response};
+#[cfg(feature = "api-tokens")]
+use axum::routing::delete;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use cookie::{Cookie, SameSite};
-#[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "oidc", feature = "kz"))]
+#[cfg(any(
+    feature = "local",
+    feature = "ldap",
+    feature = "totp",
+    feature = "oidc",
+    feature = "kz",
+    feature = "api-tokens"
+))]
 use serde::Deserialize;
 use serde::Serialize;
 #[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "kz"))]
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+#[cfg(feature = "api-tokens")]
+use crate::api_tokens::ApiTokenSummary;
 use crate::audit::{AuditEvent, AuditEventType, AuditOutcome};
-#[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "oidc", feature = "kz"))]
+#[cfg(any(
+    feature = "local",
+    feature = "ldap",
+    feature = "totp",
+    feature = "oidc",
+    feature = "kz",
+    feature = "api-tokens"
+))]
 use crate::error::PublicErrorCode;
 use crate::error::{AuthError, ProblemDetails};
 #[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "kz"))]
 use crate::principal::IssuedSession;
-#[cfg(any(feature = "local", feature = "ldap"))]
+#[cfg(any(feature = "local", feature = "ldap", feature = "totp"))]
 use crate::principal::SecretString;
 use crate::principal::{Principal, RequestContext};
+#[cfg(feature = "oidc")]
+pub use crate::providers::oidc::oidc_state_cookie_hash;
 use crate::{ActiveProvidersInfo, AuthService, CookieSameSite};
 
 static MISSING_PEER_IP_WARNED: AtomicBool = AtomicBool::new(false);
@@ -51,7 +71,7 @@ const STANDARD_BODY_LIMIT_BYTES: usize = 16 * 1024;
 const KZ_SIGNATURE_BODY_LIMIT_BYTES: usize = 3 * 1024 * 1024;
 #[cfg(any(feature = "local", feature = "ldap"))]
 const MAX_USERNAME_BYTES: usize = 256;
-#[cfg(any(feature = "local", feature = "ldap"))]
+#[cfg(any(feature = "local", feature = "ldap", feature = "totp"))]
 const MAX_PASSWORD_BYTES: usize = 4096;
 #[cfg(feature = "totp")]
 const MAX_MFA_CODE_BYTES: usize = 64;
@@ -251,7 +271,14 @@ impl IntoResponse for AuthHttpError {
 }
 
 /// Internal RFC 7807 `400 Bad Request` helper for malformed JSON/query/oversized fields.
-#[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "oidc", feature = "kz"))]
+#[cfg(any(
+    feature = "local",
+    feature = "ldap",
+    feature = "totp",
+    feature = "oidc",
+    feature = "kz",
+    feature = "api-tokens"
+))]
 fn bad_request_response(detail: impl Into<String>) -> Response {
     problem_response(ProblemDetails {
         problem_type: "urn:unbatch:auth:bad-request".into(),
@@ -266,7 +293,7 @@ fn bad_request_response(detail: impl Into<String>) -> Response {
 
 /// Maps Axum `JsonRejection` to RFC 7807 `ProblemDetails`, preserving `413 Payload Too Large`
 /// when `DefaultBodyLimit` rejects an oversized body.
-#[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "kz"))]
+#[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "kz", feature = "api-tokens"))]
 fn json_rejection_response(rej: JsonRejection, malformed_detail: &str) -> Response {
     if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
         problem_response(ProblemDetails {
@@ -296,7 +323,46 @@ impl<S: Send + Sync> FromRequestParts<S> for PeerIp {
     }
 }
 
+async fn authenticate_request_token(service: &AuthService, token: &str) -> Result<Principal, AuthError> {
+    #[cfg(feature = "api-tokens")]
+    {
+        service.authenticate_session_or_api_token(token).await
+    }
+    #[cfg(not(feature = "api-tokens"))]
+    {
+        service.authenticate_session_token(token).await
+    }
+}
+
+async fn authenticate_interactive_principal(
+    auth_state: &AuthHttpState,
+    headers: &HeaderMap,
+    ctx: &RequestContext,
+) -> Result<Principal, AuthHttpError> {
+    let Some(token) = extract_session_token(headers, &auth_state.service.config().session.cookie_name) else {
+        emit_access_denied(&auth_state.service, ctx, "missing_session_token").await;
+        return Err(AuthHttpError(AuthError::Unauthorized));
+    };
+    let principal = match authenticate_request_token(&auth_state.service, &token).await {
+        Ok(p) => p,
+        Err(err) => {
+            if matches!(err, AuthError::Unauthorized) {
+                emit_access_denied(&auth_state.service, ctx, "invalid_or_expired_session").await;
+            }
+            return Err(AuthHttpError(err));
+        }
+    };
+    if principal.is_api_token() {
+        emit_access_denied(&auth_state.service, ctx, "api_token_not_allowed_on_interactive_endpoint").await;
+        return Err(AuthHttpError(AuthError::Forbidden(
+            "this endpoint requires an interactive session and cannot be called with an API token".into(),
+        )));
+    }
+    Ok(principal)
+}
+
 /// Axum extractor that authenticates the caller via session cookie or `Authorization: Bearer <token>`
+/// (supporting both opaque session tokens and scoped API tokens when `feature = "api-tokens"` is enabled)
 /// and yields the canonical [`Principal`], returning `401 Unauthorized` on failure.
 #[derive(Debug, Clone)]
 pub struct AuthPrincipal(pub Principal);
@@ -317,7 +383,7 @@ where
             emit_access_denied(&auth_state.service, &ctx, "missing_session_token").await;
             return Err(AuthHttpError(AuthError::Unauthorized));
         };
-        match auth_state.service.authenticate_session_token(&token).await {
+        match authenticate_request_token(&auth_state.service, &token).await {
             Ok(principal) => Ok(AuthPrincipal(principal)),
             Err(err) => {
                 if matches!(err, AuthError::Unauthorized) {
@@ -329,10 +395,9 @@ where
     }
 }
 
-/// Optional Axum extractor that returns `Some(Principal)` if a valid session is present,
-/// `None` if no session or an expired/invalid session token was provided, and propagates
-/// backend errors (such as `500 Internal Server Error` on storage outages) instead of silently
-/// degrading to unauthenticated.
+/// Optional Axum extractor that returns `Some(Principal)` if a valid session or API token is present,
+/// `None` if no token or an expired/invalid token was provided, and propagates backend errors
+/// (such as `500 Internal Server Error` on storage outages) instead of silently degrading to unauthenticated.
 #[derive(Debug, Clone)]
 pub struct OptionalAuthPrincipal(pub Option<Principal>);
 
@@ -349,7 +414,7 @@ where
         else {
             return Ok(OptionalAuthPrincipal(None));
         };
-        match auth_state.service.authenticate_session_token(&token).await {
+        match authenticate_request_token(&auth_state.service, &token).await {
             Ok(p) => Ok(OptionalAuthPrincipal(Some(p))),
             Err(AuthError::Unauthorized) => Ok(OptionalAuthPrincipal(None)),
             Err(err) => Err(AuthHttpError(err)),
@@ -368,7 +433,9 @@ async fn add_no_store_headers(mut response: Response) -> Response {
 /// Routes mounted relative to the router root (nest at `/auth` or use [`auth_router`]):
 /// - `GET  /providers`
 /// - `POST /login` (requires `local` or `ldap`)
-/// - `POST /mfa/verify` (requires `totp`)
+/// - `POST /password` (requires `local`)
+/// - `POST /mfa/verify`, `POST /mfa/setup`, `POST /mfa/confirm`, `POST /mfa/disable` (requires `totp`)
+/// - `GET  /tokens`, `POST /tokens`, `DELETE /tokens/{id}` (requires `api-tokens`)
 /// - `POST /logout`
 /// - `POST /logout-all`
 /// - `GET  /me`
@@ -391,9 +458,26 @@ where
     let router =
         router.route("/login", post(handle_login::<S>).layer(DefaultBodyLimit::max(STANDARD_BODY_LIMIT_BYTES)));
 
+    #[cfg(feature = "local")]
+    let router = router
+        .route("/password", post(handle_change_password::<S>).layer(DefaultBodyLimit::max(STANDARD_BODY_LIMIT_BYTES)));
+
     #[cfg(feature = "totp")]
     let router = router
-        .route("/mfa/verify", post(handle_mfa_verify::<S>).layer(DefaultBodyLimit::max(STANDARD_BODY_LIMIT_BYTES)));
+        .route("/mfa/verify", post(handle_mfa_verify::<S>).layer(DefaultBodyLimit::max(STANDARD_BODY_LIMIT_BYTES)))
+        .route("/mfa/setup", post(handle_mfa_setup::<S>).layer(DefaultBodyLimit::max(STANDARD_BODY_LIMIT_BYTES)))
+        .route("/mfa/confirm", post(handle_mfa_confirm::<S>).layer(DefaultBodyLimit::max(STANDARD_BODY_LIMIT_BYTES)))
+        .route("/mfa/disable", post(handle_mfa_disable::<S>).layer(DefaultBodyLimit::max(STANDARD_BODY_LIMIT_BYTES)));
+
+    #[cfg(feature = "api-tokens")]
+    let router = router
+        .route(
+            "/tokens",
+            get(handle_list_api_tokens::<S>)
+                .post(handle_create_api_token::<S>)
+                .layer(DefaultBodyLimit::max(STANDARD_BODY_LIMIT_BYTES)),
+        )
+        .route("/tokens/{id}", delete(handle_revoke_api_token::<S>));
 
     #[cfg(feature = "oidc")]
     let router = router
@@ -481,6 +565,26 @@ pub fn build_csrf_cookie_header(
         .same_site(cookie_same_site(cfg.cookie_same_site))
         .path(cfg.cookie_path.clone())
         .max_age(cookie::time::Duration::seconds(max_age));
+    if let Some(domain) = &cfg.cookie_domain {
+        builder = builder.domain(domain.clone());
+    }
+    let cookie = builder.build();
+    HeaderValue::from_str(&cookie.to_string())
+        .map_err(|e| AuthError::config_with_source("invalid CSRF cookie header", e))
+}
+
+/// Builds a `Set-Cookie` header that clears the double-submit CSRF cookie (`Max-Age=0`).
+pub fn build_clear_csrf_cookie_header(
+    service: &AuthService,
+    http_cfg: &AuthHttpConfig,
+) -> Result<HeaderValue, AuthError> {
+    let cfg = &service.config().session;
+    let mut builder = Cookie::build((http_cfg.csrf_cookie_name.clone(), String::new()))
+        .http_only(false)
+        .secure(cfg.cookie_secure)
+        .same_site(cookie_same_site(cfg.cookie_same_site))
+        .path(cfg.cookie_path.clone())
+        .max_age(cookie::time::Duration::seconds(0));
     if let Some(domain) = &cfg.cookie_domain {
         builder = builder.domain(domain.clone());
     }
@@ -654,8 +758,8 @@ fn cookie_same_site(mode: CookieSameSite) -> SameSite {
     }
 }
 
-#[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "oidc", feature = "kz"))]
-fn build_session_cookie_header(service: &AuthService, token: &str) -> Result<HeaderValue, AuthError> {
+/// Builds the `HttpOnly` session cookie `Set-Cookie` header matching [`crate::SessionConfig`].
+pub fn build_session_cookie_header(service: &AuthService, token: &str) -> Result<HeaderValue, AuthError> {
     let cfg = &service.config().session;
     let max_age = cfg.absolute_timeout_secs.max(0);
     let mut builder = Cookie::build((cfg.cookie_name.clone(), token.to_owned()))
@@ -671,7 +775,8 @@ fn build_session_cookie_header(service: &AuthService, token: &str) -> Result<Hea
     HeaderValue::from_str(&cookie.to_string()).map_err(|e| AuthError::config_with_source("invalid cookie header", e))
 }
 
-fn build_clear_session_cookie_header(service: &AuthService) -> Result<HeaderValue, AuthError> {
+/// Builds a `Set-Cookie` header that clears the session cookie (`Max-Age=0`).
+pub fn build_clear_session_cookie_header(service: &AuthService) -> Result<HeaderValue, AuthError> {
     let cfg = &service.config().session;
     let mut builder = Cookie::build((cfg.cookie_name.clone(), String::new()))
         .http_only(true)
@@ -764,12 +869,13 @@ async fn finalize_session_json_response(
 
 // ── Core Handlers ──────────────────────────────────────────────────────────
 
-async fn handle_providers<S>(State(state): State<S>) -> Json<ActiveProvidersInfo>
+async fn handle_providers<S>(State(state): State<S>) -> Result<Json<ActiveProvidersInfo>, AuthHttpError>
 where
     AuthHttpState: FromRef<S>,
 {
     let auth_state = AuthHttpState::from_ref(&state);
-    Json(auth_state.service.active_providers())
+    let info = auth_state.service.active_providers_async().await?;
+    Ok(Json(info))
 }
 
 async fn handle_me<S>(
@@ -787,7 +893,7 @@ where
     let Some(token) = extract_session_token(&headers, &auth_state.service.config().session.cookie_name) else {
         return Err(AuthHttpError(AuthError::Unauthorized));
     };
-    match auth_state.service.authenticate_session_token(&token).await {
+    match authenticate_request_token(&auth_state.service, &token).await {
         Ok(principal) => Ok(Json(principal)),
         Err(err) => {
             if matches!(err, AuthError::Unauthorized) {
@@ -816,6 +922,11 @@ where
     let clear = build_clear_session_cookie_header(&auth_state.service)?;
     let mut resp = StatusCode::NO_CONTENT.into_response();
     resp.headers_mut().append(SET_COOKIE, clear);
+    if extract_cookie_value(&headers, &auth_state.http_config.csrf_cookie_name).is_some()
+        && let Ok(clear_csrf) = build_clear_csrf_cookie_header(&auth_state.service, &auth_state.http_config)
+    {
+        resp.headers_mut().append(SET_COOKIE, clear_csrf);
+    }
     Ok(resp)
 }
 
@@ -836,8 +947,10 @@ async fn revoke_existing_cookie_session(
     Ok(())
 }
 
-#[cfg(feature = "oidc")]
-fn is_safe_relative_redirect(raw: &str) -> bool {
+/// Validates that `raw` is a safe same-origin relative redirect path (printable ASCII, starts with
+/// single `/`, no `//`, `/\`, or path backslashes, max 2048 bytes). Prevents open-redirect attacks.
+#[must_use]
+pub fn is_safe_relative_redirect(raw: &str) -> bool {
     if raw.len() > 2048 || !raw.starts_with('/') || raw.starts_with("//") || raw.starts_with("/\\") {
         return false;
     }
@@ -859,23 +972,16 @@ where
     let auth_state = AuthHttpState::from_ref(&state);
     let ctx = request_context(&headers, &auth_state.http_config, peer_ip);
     verify_csrf_and_audit(&auth_state, &headers, &ctx, true).await?;
-    let Some(token) = extract_session_token(&headers, &auth_state.service.config().session.cookie_name) else {
-        emit_access_denied(&auth_state.service, &ctx, "missing_session_token").await;
-        return Err(AuthHttpError(AuthError::Unauthorized));
-    };
-    let principal = match auth_state.service.authenticate_session_token(&token).await {
-        Ok(p) => p,
-        Err(err) => {
-            if matches!(err, AuthError::Unauthorized) {
-                emit_access_denied(&auth_state.service, &ctx, "invalid_or_expired_session").await;
-            }
-            return Err(AuthHttpError(err));
-        }
-    };
+    let principal = authenticate_interactive_principal(&auth_state, &headers, &ctx).await?;
     let revoked_sessions = auth_state.service.logout_all(&principal.user_id, Some(principal.username), &ctx).await?;
     let clear = build_clear_session_cookie_header(&auth_state.service)?;
     let mut resp = Json(LogoutAllResponse { revoked_sessions }).into_response();
     resp.headers_mut().append(SET_COOKIE, clear);
+    if extract_cookie_value(&headers, &auth_state.http_config.csrf_cookie_name).is_some()
+        && let Ok(clear_csrf) = build_clear_csrf_cookie_header(&auth_state.service, &auth_state.http_config)
+    {
+        resp.headers_mut().append(SET_COOKIE, clear_csrf);
+    }
     Ok(resp)
 }
 
@@ -916,7 +1022,10 @@ where
     }
     let password = SecretString::new(body.password.clone());
 
-    let active = auth_state.service.active_providers();
+    let active = match auth_state.service.active_providers_async().await {
+        Ok(a) => a,
+        Err(e) => return AuthHttpError(e).into_response(),
+    };
     let issued_res = match body.provider.as_deref() {
         #[cfg(feature = "ldap")]
         Some("ldap") => {
@@ -935,6 +1044,10 @@ where
             } else {
                 auth_state.service.login_local(&body.username, password, &ctx).await
             }
+        }
+        #[cfg(feature = "ldap")]
+        Some(slug) if active.ldap_providers.iter().any(|p| p == slug) => {
+            auth_state.service.login_ldap_provider(slug, &body.username, password, &ctx).await
         }
         Some(_) => {
             emit_access_denied(&auth_state.service, &ctx, "unsupported_login_provider").await;
@@ -981,7 +1094,61 @@ where
     }
 }
 
-// ── TOTP MFA Verify Handler ────────────────────────────────────────────────
+// ── Local Password Change Handler ──────────────────────────────────────────
+
+#[cfg(feature = "local")]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+struct ChangePasswordRequest {
+    current_password: String,
+    new_password: String,
+}
+
+#[cfg(feature = "local")]
+async fn handle_change_password<S>(
+    State(state): State<S>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+    body_res: Result<Json<ChangePasswordRequest>, JsonRejection>,
+) -> Response
+where
+    AuthHttpState: FromRef<S>,
+{
+    let auth_state = AuthHttpState::from_ref(&state);
+    let ctx = request_context(&headers, &auth_state.http_config, peer_ip);
+    if let Err(err) = verify_csrf_and_audit(&auth_state, &headers, &ctx, true).await {
+        return err.into_response();
+    }
+    let principal = match authenticate_interactive_principal(&auth_state, &headers, &ctx).await {
+        Ok(p) => p,
+        Err(err) => return err.into_response(),
+    };
+    let Json(body) = match body_res {
+        Ok(b) => b,
+        Err(rej) => return json_rejection_response(rej, "Malformed JSON password change payload"),
+    };
+    if body.current_password.len() > MAX_PASSWORD_BYTES || body.new_password.len() > MAX_PASSWORD_BYTES {
+        return bad_request_response("Password field exceeds maximum allowed length");
+    }
+    let current = SecretString::new(body.current_password.clone());
+    let new_pw = SecretString::new(body.new_password.clone());
+    let issued = match auth_state.service.change_password(&principal, current, new_pw, &ctx).await {
+        Ok(s) => s,
+        Err(err) => return AuthHttpError(err).into_response(),
+    };
+    let cookie_val = match build_session_cookie_header(&auth_state.service, issued.token.expose()) {
+        Ok(v) => v,
+        Err(err) => {
+            revoke_uncommitted_session(&auth_state.service, &issued.session.session_id).await;
+            return AuthHttpError(err).into_response();
+        }
+    };
+    let mut resp = Json(issued.principal).into_response();
+    resp.headers_mut().append(SET_COOKIE, cookie_val);
+    resp
+}
+
+// ── TOTP MFA Verify & Management Handlers ──────────────────────────────────
 
 #[cfg(feature = "totp")]
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -1070,6 +1237,228 @@ where
     }
 }
 
+#[cfg(feature = "totp")]
+#[derive(Serialize)]
+struct MfaSetupResponse {
+    secret_base32: String,
+    otpauth_uri: String,
+}
+
+#[cfg(feature = "totp")]
+async fn handle_mfa_setup<S>(
+    State(state): State<S>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+) -> Result<Json<MfaSetupResponse>, AuthHttpError>
+where
+    AuthHttpState: FromRef<S>,
+{
+    let auth_state = AuthHttpState::from_ref(&state);
+    let ctx = request_context(&headers, &auth_state.http_config, peer_ip);
+    verify_csrf_and_audit(&auth_state, &headers, &ctx, true).await?;
+    let principal = authenticate_interactive_principal(&auth_state, &headers, &ctx).await?;
+    let enroll = auth_state.service.begin_totp_enrollment(&principal.user_id).await?;
+    Ok(Json(MfaSetupResponse {
+        secret_base32: enroll.secret_base32.expose().to_owned(),
+        otpauth_uri: enroll.otpauth_uri.expose().to_owned(),
+    }))
+}
+
+#[cfg(feature = "totp")]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+struct MfaConfirmRequest {
+    code: String,
+}
+
+#[cfg(feature = "totp")]
+#[derive(Serialize)]
+struct MfaConfirmResponse {
+    recovery_codes: Vec<String>,
+}
+
+#[cfg(feature = "totp")]
+async fn handle_mfa_confirm<S>(
+    State(state): State<S>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+    body_res: Result<Json<MfaConfirmRequest>, JsonRejection>,
+) -> Response
+where
+    AuthHttpState: FromRef<S>,
+{
+    let auth_state = AuthHttpState::from_ref(&state);
+    let ctx = request_context(&headers, &auth_state.http_config, peer_ip);
+    if let Err(err) = verify_csrf_and_audit(&auth_state, &headers, &ctx, true).await {
+        return err.into_response();
+    }
+    let principal = match authenticate_interactive_principal(&auth_state, &headers, &ctx).await {
+        Ok(p) => p,
+        Err(err) => return err.into_response(),
+    };
+    let Json(body) = match body_res {
+        Ok(b) => b,
+        Err(rej) => return json_rejection_response(rej, "Malformed JSON MFA confirm payload"),
+    };
+    if body.code.len() > MAX_MFA_CODE_BYTES {
+        return bad_request_response("MFA code exceeds maximum allowed length");
+    }
+    match auth_state.service.confirm_totp_enrollment_and_issue_recovery_codes(&principal, &body.code, &ctx).await {
+        Ok(codes) => {
+            Json(MfaConfirmResponse { recovery_codes: codes.into_iter().map(|c| c.expose().to_owned()).collect() })
+                .into_response()
+        }
+        Err(err) => AuthHttpError(err).into_response(),
+    }
+}
+
+#[cfg(feature = "totp")]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+struct MfaDisableRequest {
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+#[cfg(feature = "totp")]
+async fn handle_mfa_disable<S>(
+    State(state): State<S>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+    body_res: Result<Json<MfaDisableRequest>, JsonRejection>,
+) -> Response
+where
+    AuthHttpState: FromRef<S>,
+{
+    let auth_state = AuthHttpState::from_ref(&state);
+    let ctx = request_context(&headers, &auth_state.http_config, peer_ip);
+    if let Err(err) = verify_csrf_and_audit(&auth_state, &headers, &ctx, true).await {
+        return err.into_response();
+    }
+    let principal = match authenticate_interactive_principal(&auth_state, &headers, &ctx).await {
+        Ok(p) => p,
+        Err(err) => return err.into_response(),
+    };
+    let Json(body) = match body_res {
+        Ok(b) => b,
+        Err(rej) => return json_rejection_response(rej, "Malformed JSON MFA disable payload"),
+    };
+    if body.password.as_ref().is_some_and(|p| p.len() > MAX_PASSWORD_BYTES)
+        || body.code.as_ref().is_some_and(|c| c.len() > MAX_MFA_CODE_BYTES)
+    {
+        return bad_request_response("MFA disable field exceeds maximum allowed length");
+    }
+    let password = body.password.as_deref().filter(|s| !s.is_empty()).map(SecretString::new);
+    match auth_state.service.disable_totp(&principal, password, body.code.as_deref(), &ctx).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => AuthHttpError(err).into_response(),
+    }
+}
+
+// ── Scoped API Token Handlers (`feature = "api-tokens"`) ───────────────────
+
+#[cfg(feature = "api-tokens")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateApiTokenRequest {
+    name: String,
+    scopes: BTreeSet<String>,
+    #[serde(default)]
+    expires_at: Option<i64>,
+}
+
+#[cfg(feature = "api-tokens")]
+#[derive(Serialize)]
+struct CreateApiTokenResponse {
+    token: String,
+    metadata: ApiTokenSummary,
+}
+
+#[cfg(feature = "api-tokens")]
+async fn handle_list_api_tokens<S>(
+    State(state): State<S>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ApiTokenSummary>>, AuthHttpError>
+where
+    AuthHttpState: FromRef<S>,
+{
+    let auth_state = AuthHttpState::from_ref(&state);
+    let ctx = request_context(&headers, &auth_state.http_config, peer_ip);
+    let principal = authenticate_interactive_principal(&auth_state, &headers, &ctx).await?;
+    let tokens = auth_state.service.list_api_tokens(&principal).await?;
+    Ok(Json(tokens))
+}
+
+#[cfg(feature = "api-tokens")]
+async fn handle_create_api_token<S>(
+    State(state): State<S>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+    body_res: Result<Json<CreateApiTokenRequest>, JsonRejection>,
+) -> Response
+where
+    AuthHttpState: FromRef<S>,
+{
+    let auth_state = AuthHttpState::from_ref(&state);
+    let ctx = request_context(&headers, &auth_state.http_config, peer_ip);
+    if let Err(err) = verify_csrf_and_audit(&auth_state, &headers, &ctx, true).await {
+        return err.into_response();
+    }
+    let principal = match authenticate_interactive_principal(&auth_state, &headers, &ctx).await {
+        Ok(p) => p,
+        Err(err) => return err.into_response(),
+    };
+    let Json(body) = match body_res {
+        Ok(b) => b,
+        Err(rej) => return json_rejection_response(rej, "Malformed JSON API token create payload"),
+    };
+    match auth_state.service.create_api_token(&principal, &body.name, body.scopes, body.expires_at, &ctx).await {
+        Ok(issued) => (
+            StatusCode::CREATED,
+            Json(CreateApiTokenResponse { token: issued.token.expose().to_owned(), metadata: issued.metadata }),
+        )
+            .into_response(),
+        Err(err) => AuthHttpError(err).into_response(),
+    }
+}
+
+#[cfg(feature = "api-tokens")]
+async fn handle_revoke_api_token<S>(
+    State(state): State<S>,
+    PeerIp(peer_ip): PeerIp,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response
+where
+    AuthHttpState: FromRef<S>,
+{
+    let auth_state = AuthHttpState::from_ref(&state);
+    let ctx = request_context(&headers, &auth_state.http_config, peer_ip);
+    if let Err(err) = verify_csrf_and_audit(&auth_state, &headers, &ctx, true).await {
+        return err.into_response();
+    }
+    let principal = match authenticate_interactive_principal(&auth_state, &headers, &ctx).await {
+        Ok(p) => p,
+        Err(err) => return err.into_response(),
+    };
+    match auth_state.service.revoke_api_token(&principal, &id, false, &ctx).await {
+        Ok(Some(summary)) => Json(summary).into_response(),
+        Ok(None) => problem_response(ProblemDetails {
+            problem_type: "urn:unbatch:auth:not-found".into(),
+            title: "Not found".into(),
+            status: 404,
+            detail: "API token not found".into(),
+            retry_after_secs: None,
+            challenge_token: None,
+            code: None,
+        }),
+        Err(err) => AuthHttpError(err).into_response(),
+    }
+}
+
 // ── OIDC Handlers ──────────────────────────────────────────────────────────
 
 #[cfg(feature = "oidc")]
@@ -1123,8 +1512,9 @@ fn oidc_error_response(http_cfg: &AuthHttpConfig, err: AuthError) -> Response {
     AuthHttpError(err).into_response()
 }
 
+/// Builds the `HttpOnly` OIDC browser state-binding `Set-Cookie` header.
 #[cfg(feature = "oidc")]
-fn build_oidc_state_cookie_header(
+pub fn build_oidc_state_cookie_header(
     service: &AuthService,
     http_cfg: &AuthHttpConfig,
     state_hash: &str,
@@ -1141,8 +1531,9 @@ fn build_oidc_state_cookie_header(
     HeaderValue::from_str(&cookie.to_string()).map_err(|e| AuthError::config_with_source("invalid cookie header", e))
 }
 
+/// Builds a `Set-Cookie` header that clears the OIDC state-binding cookie (`Max-Age=0`).
 #[cfg(feature = "oidc")]
-fn build_clear_oidc_state_cookie_header(
+pub fn build_clear_oidc_state_cookie_header(
     service: &AuthService,
     http_cfg: &AuthHttpConfig,
 ) -> Result<HeaderValue, AuthError> {
@@ -1193,9 +1584,13 @@ where
     if let Err(err) = auth_state.service.check_ip_rate_limit(&ctx, crate::crypto::now_unix_secs()) {
         return AuthHttpError(err).into_response();
     }
-    let Some(challenge_ttl_secs) = auth_state.service.oidc_provider_challenge_ttl_secs(&provider) else {
-        emit_access_denied(&auth_state.service, &ctx, "unknown_oidc_provider").await;
-        return AuthHttpError(AuthError::Forbidden("unknown OIDC provider".into())).into_response();
+    let challenge_ttl_secs = match auth_state.service.oidc_provider_challenge_ttl_secs(&provider).await {
+        Ok(Some(ttl)) => ttl,
+        Ok(None) => {
+            emit_access_denied(&auth_state.service, &ctx, "unknown_oidc_provider").await;
+            return AuthHttpError(AuthError::Forbidden("unknown OIDC provider".into())).into_response();
+        }
+        Err(err) => return AuthHttpError(err).into_response(),
     };
     let Query(query) = match query_res {
         Ok(q) => q,
@@ -1263,9 +1658,13 @@ where
     let ctx = request_context(&headers, &auth_state.http_config, peer_ip);
 
     // Reject unknown providers with 403 Forbidden (never 500) without disturbing any valid state cookie.
-    if auth_state.service.oidc_provider_challenge_ttl_secs(&provider).is_none() {
-        emit_access_denied(&auth_state.service, &ctx, "unknown_oidc_provider").await;
-        return AuthHttpError(AuthError::Forbidden("unknown OIDC provider".into())).into_response();
+    match auth_state.service.oidc_provider_challenge_ttl_secs(&provider).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            emit_access_denied(&auth_state.service, &ctx, "unknown_oidc_provider").await;
+            return AuthHttpError(AuthError::Forbidden("unknown OIDC provider".into())).into_response();
+        }
+        Err(err) => return AuthHttpError(err).into_response(),
     }
 
     let Query(query) = match query_res {

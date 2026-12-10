@@ -56,6 +56,7 @@ pub(crate) fn create_enrollment_internal(
     user_id: &str,
     issuer: &str,
     account_name: &str,
+    recovery_code_count: usize,
 ) -> Result<CreatedTotpEnrollment, AuthError> {
     let mut secret = Zeroizing::new([0u8; 20]);
     OsRng.fill_bytes(&mut *secret);
@@ -72,7 +73,7 @@ pub(crate) fn create_enrollment_internal(
         TOTP_PERIOD_SECS
     ));
 
-    let (recovery_codes, recovery_hashes) = generate_recovery_codes_keyed(master_key, RECOVERY_CODE_COUNT)?;
+    let (recovery_codes, recovery_hashes) = generate_recovery_codes_keyed(master_key, recovery_code_count)?;
 
     Ok(CreatedTotpEnrollment {
         enrollment: TotpEnrollment {
@@ -95,7 +96,18 @@ pub fn create_enrollment(
     issuer: &str,
     account_name: &str,
 ) -> Result<TotpEnrollment, AuthError> {
-    Ok(create_enrollment_internal(master_key, user_id, issuer, account_name)?.enrollment)
+    create_enrollment_with_count(master_key, user_id, issuer, account_name, RECOVERY_CODE_COUNT)
+}
+
+/// Generates a new 160-bit (20-byte) TOTP enrollment + `recovery_code_count` one-time recovery codes.
+pub fn create_enrollment_with_count(
+    master_key: &MasterKey,
+    user_id: &str,
+    issuer: &str,
+    account_name: &str,
+    recovery_code_count: usize,
+) -> Result<TotpEnrollment, AuthError> {
+    Ok(create_enrollment_internal(master_key, user_id, issuer, account_name, recovery_code_count)?.enrollment)
 }
 
 /// Computes the 6-digit RFC 6238 TOTP code for raw secret bytes at a given counter step.
@@ -341,7 +353,7 @@ mod tests {
     #[test]
     fn enrollment_verify_replay_and_keyed_recovery_codes() {
         let mk = MasterKey::generate();
-        let created = create_enrollment_internal(&mk, "user-42", "Unbatch", "alice").unwrap();
+        let created = create_enrollment_internal(&mk, "user-42", "Unbatch", "alice", RECOVERY_CODE_COUNT).unwrap();
         let enroll = created.enrollment;
         assert_eq!(enroll.recovery_codes.len(), 8);
         assert_eq!(created.recovery_hashes.len(), 8);

@@ -25,18 +25,20 @@ const DEFAULT_METADATA_TTL_SECS: i64 = 3600;
 const MAX_OIDC_HTTP_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
 
 /// Returns the provider-scoped `ChallengeStore` kind for OIDC state isolation.
-pub(crate) fn oidc_challenge_kind(provider: &str) -> String {
+#[must_use]
+pub fn oidc_challenge_kind(provider: &str) -> String {
     format!("{OIDC_CHALLENGE_KIND}:{provider}")
 }
 
 /// Computes the hashed `ChallengeStore` key for an OIDC `state` token (avoids storing raw secrets in DB).
-pub(crate) fn oidc_state_storage_key(state: &str) -> String {
+#[must_use]
+pub fn oidc_state_storage_key(state: &str) -> String {
     sha256_hex(state.as_bytes())
 }
 
 /// Computes the provider-bound Login CSRF cookie value (`SHA-256("{provider}:{state}")`).
-#[cfg(feature = "axum")]
-pub(crate) fn oidc_state_cookie_hash(provider: &str, state: &str) -> String {
+#[must_use]
+pub fn oidc_state_cookie_hash(provider: &str, state: &str) -> String {
     sha256_hex(format!("{provider}:{state}").as_bytes())
 }
 
@@ -101,6 +103,11 @@ pub struct OidcProviderConfig {
     pub discovery_ttl_secs: i64,
     /// TTL in seconds for cached JWKS keys so revoked/rotated IdP keys expire promptly (default 3600s).
     pub jwks_ttl_secs: i64,
+    /// Optional explicit RP-Initiated Logout endpoint overriding discovered `end_session_endpoint`.
+    pub end_session_endpoint_override: Option<String>,
+    /// Allow just-in-time provisioning of new `UserRecord` rows on first OIDC login (default `true`).
+    /// Set `false` to restrict login strictly to pre-provisioned accounts.
+    pub allow_jit_provisioning: bool,
     /// Allow plain `http://` issuer/redirect/discovered endpoints (default `false`; ONLY for local tests).
     pub allow_insecure_http: bool,
 }
@@ -151,6 +158,8 @@ impl OidcProviderConfig {
             jwks_refresh_cooldown_secs: DEFAULT_JWKS_REFRESH_COOLDOWN_SECS,
             discovery_ttl_secs: DEFAULT_METADATA_TTL_SECS,
             jwks_ttl_secs: DEFAULT_METADATA_TTL_SECS,
+            end_session_endpoint_override: None,
+            allow_jit_provisioning: true,
             allow_insecure_http: false,
         }
     }
@@ -162,10 +171,34 @@ impl OidcProviderConfig {
     }
 
     #[must_use]
+    pub fn with_end_session_endpoint_override(mut self, url: impl Into<String>) -> Self {
+        self.end_session_endpoint_override = Some(url.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_allow_jit_provisioning(mut self, allow: bool) -> Self {
+        self.allow_jit_provisioning = allow;
+        self
+    }
+
+    #[must_use]
     pub fn with_allow_insecure_http(mut self, allow: bool) -> Self {
         self.allow_insecure_http = allow;
         self
     }
+}
+
+/// Connectivity probe summary returned by [`OidcProvider::probe`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OidcProbeResult {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub jwks_uri: String,
+    pub has_end_session_endpoint: bool,
+    pub latency_ms: u64,
 }
 
 #[non_exhaustive]
@@ -322,8 +355,13 @@ impl OidcProvider {
         }
         config.issuer_url = config.issuer_url.trim().to_owned();
         config.redirect_uri = config.redirect_uri.trim().to_owned();
+        config.end_session_endpoint_override =
+            config.end_session_endpoint_override.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         validate_oidc_url(&config.issuer_url, config.allow_insecure_http, "issuer_url", true)?;
         validate_oidc_url(&config.redirect_uri, config.allow_insecure_http, "redirect_uri", false)?;
+        if let Some(ref end_sess) = config.end_session_endpoint_override {
+            validate_oidc_url(end_sess, config.allow_insecure_http, "end_session_endpoint_override", false)?;
+        }
         let http =
             build_reqwest_client(config.extra_ca_pem.as_deref(), Duration::from_secs(config.http_timeout_secs.max(1)))?;
         Ok(Self {
@@ -337,6 +375,23 @@ impl OidcProvider {
 
     pub fn config(&self) -> &OidcProviderConfig {
         &self.config
+    }
+
+    /// Executes a live OIDC Discovery probe (validating issuer & HTTPS endpoints) and returns metadata + latency.
+    pub async fn probe(&self) -> Result<OidcProbeResult, AuthError> {
+        let started = std::time::Instant::now();
+        let doc = self.discovery().await?;
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let has_end_session_endpoint =
+            self.config.end_session_endpoint_override.is_some() || doc.end_session_endpoint.is_some();
+        Ok(OidcProbeResult {
+            issuer: doc.issuer,
+            authorization_endpoint: doc.authorization_endpoint,
+            token_endpoint: doc.token_endpoint,
+            jwks_uri: doc.jwks_uri,
+            has_end_session_endpoint,
+            latency_ms,
+        })
     }
 
     /// Fetches or returns the cached OIDC discovery document (with TTL + singleflight refresh).
@@ -544,15 +599,21 @@ impl OidcProvider {
         Ok(identity)
     }
 
-    /// Builds an RP-Initiated Logout URL if the provider exposes `end_session_endpoint`.
+    /// Builds an RP-Initiated Logout URL using `end_session_endpoint_override` if configured,
+    /// otherwise falling back to the provider's discovered `end_session_endpoint`.
     pub async fn build_logout_url(
         &self,
         id_token_hint: Option<&str>,
         post_logout_redirect_uri: Option<&str>,
     ) -> Result<Option<String>, AuthError> {
-        let doc = self.discovery().await?;
-        let Some(endpoint) = doc.end_session_endpoint else {
-            return Ok(None);
+        let endpoint = if let Some(override_url) = &self.config.end_session_endpoint_override {
+            override_url.clone()
+        } else {
+            let doc = self.discovery().await?;
+            let Some(discovered) = doc.end_session_endpoint else {
+                return Ok(None);
+            };
+            discovered
         };
         let mut url = Url::parse(&endpoint)
             .map_err(|e| AuthError::provider_unavailable_with_source("invalid end_session_endpoint URL", e))?;

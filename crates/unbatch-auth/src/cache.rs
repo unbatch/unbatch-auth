@@ -1,0 +1,227 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use crate::crypto::now_unix_secs;
+use crate::principal::{Principal, SessionRecord};
+
+/// Default bounded capacity for [`SessionCache`].
+pub const DEFAULT_SESSION_CACHE_CAPACITY: usize = 4096;
+/// Default short TTL for cached authenticated sessions (15 seconds).
+pub const DEFAULT_SESSION_CACHE_TTL_SECS: u64 = 15;
+
+/// Cached authenticated session snapshot returned by [`SessionCache::get`].
+#[derive(Clone, Debug)]
+pub struct CachedSession {
+    pub session: SessionRecord,
+    pub principal: Principal,
+}
+
+struct CacheEntry {
+    value: CachedSession,
+    cached_until: Instant,
+    seq: u64,
+}
+
+struct CacheInner {
+    entries: HashMap<String, CacheEntry>,
+    order: VecDeque<(String, u64)>,
+    next_seq: u64,
+}
+
+/// Optional bounded LRU + short-TTL in-memory session cache with instant per-token
+/// and per-user invalidation.
+///
+/// Attach to [`crate::AuthService::with_session_cache`] to reduce PostgreSQL round-trips under
+/// bursty parallel API traffic. In multi-replica deployments, pair with
+/// `postgres::spawn_pg_cache_invalidation_listener` (or another pub/sub bus) to broadcast
+/// `invalidate_token` / `invalidate_user` across replicas immediately.
+pub struct SessionCache {
+    capacity: usize,
+    ttl: Duration,
+    inner: Mutex<CacheInner>,
+}
+
+impl std::fmt::Debug for SessionCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionCache")
+            .field("capacity", &self.capacity)
+            .field("ttl", &self.ttl)
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for SessionCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_SESSION_CACHE_CAPACITY, Duration::from_secs(DEFAULT_SESSION_CACHE_TTL_SECS))
+    }
+}
+
+impl SessionCache {
+    /// Creates a new bounded `SessionCache` with the given entry `capacity` and `ttl`.
+    #[must_use]
+    pub fn new(capacity: usize, ttl: Duration) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            ttl,
+            inner: Mutex::new(CacheInner {
+                entries: HashMap::with_capacity(cap.min(256)),
+                order: VecDeque::with_capacity(cap.min(256)),
+                next_seq: 0,
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Looks up a cached session by `token_hash` (SHA-256 hex), verifying both cache TTL and
+    /// session idle/absolute expiration at `now_unix`.
+    #[must_use]
+    pub fn get(&self, token_hash: &str) -> Option<CachedSession> {
+        let now_inst = Instant::now();
+        let now_unix = now_unix_secs();
+        let Ok(mut inner) = self.inner.lock() else {
+            return None;
+        };
+        let valid = match inner.entries.get(token_hash) {
+            Some(entry) if now_inst < entry.cached_until && entry.value.session.is_active_at(now_unix) => true,
+            Some(_) => {
+                inner.entries.remove(token_hash);
+                false
+            }
+            None => false,
+        };
+        if !valid {
+            return None;
+        }
+        inner.next_seq = inner.next_seq.wrapping_add(1);
+        let seq = inner.next_seq;
+        if let Some(entry) = inner.entries.get_mut(token_hash) {
+            entry.seq = seq;
+            let value = entry.value.clone();
+            inner.order.push_back((token_hash.to_owned(), seq));
+            return Some(value);
+        }
+        None
+    }
+
+    /// Inserts or refreshes a validated session in the cache, clamping TTL to the session's
+    /// remaining idle/absolute lifetime.
+    pub fn insert(&self, session: SessionRecord, principal: Principal) {
+        if self.ttl.is_zero() {
+            return;
+        }
+        let now_inst = Instant::now();
+        let now_unix = now_unix_secs();
+        let remaining_secs = session.effective_expires_at().saturating_sub(now_unix);
+        if remaining_secs <= 0 {
+            return;
+        }
+        let effective_ttl = self.ttl.min(Duration::from_secs(remaining_secs.cast_unsigned()));
+        if effective_ttl.is_zero() {
+            return;
+        }
+
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        inner.next_seq = inner.next_seq.wrapping_add(1);
+        let seq = inner.next_seq;
+        let key = session.token_hash.clone();
+        inner.entries.insert(
+            key.clone(),
+            CacheEntry { value: CachedSession { session, principal }, cached_until: now_inst + effective_ttl, seq },
+        );
+        inner.order.push_back((key, seq));
+
+        while inner.entries.len() > self.capacity {
+            let Some((old_key, old_seq)) = inner.order.pop_front() else {
+                break;
+            };
+            if inner.entries.get(&old_key).is_some_and(|e| e.seq == old_seq) {
+                inner.entries.remove(&old_key);
+            }
+        }
+        if inner.order.len() > self.capacity.saturating_mul(4) {
+            let compacted: VecDeque<(String, u64)> = inner.entries.iter().map(|(k, e)| (k.clone(), e.seq)).collect();
+            inner.order = compacted;
+        }
+    }
+
+    /// Evicts a single cached session by `token_hash` (SHA-256 hex).
+    pub fn invalidate_token(&self, token_hash: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.entries.remove(token_hash);
+        }
+    }
+
+    /// Evicts a single cached session by `session_id`.
+    pub fn invalidate_session_id(&self, session_id: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.entries.retain(|_, e| e.value.session.session_id != session_id);
+        }
+    }
+
+    /// Evicts all cached sessions belonging to `user_id`.
+    pub fn invalidate_user(&self, user_id: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.entries.retain(|_, e| e.value.session.user_id != user_id);
+        }
+    }
+
+    /// Clears all entries from the cache.
+    pub fn clear(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.entries.clear();
+            inner.order.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::principal::{Amr, AuthMethod};
+
+    fn sample_pair(uid: &str, sid: &str, hash: &str) -> (SessionRecord, Principal) {
+        let now = now_unix_secs();
+        let principal = Principal::new(uid, uid, uid, AuthMethod::Local, vec![Amr::Pwd], sid, now, now + 600);
+        let session = SessionRecord::new(sid, hash, uid, principal.clone(), now, now + 600, now + 3600);
+        (session, principal)
+    }
+
+    #[test]
+    fn session_cache_evicts_lru_and_invalidates_by_token_session_or_user() {
+        let cache = SessionCache::new(2, Duration::from_secs(30));
+        let (s1, p1) = sample_pair("u1", "s1", "h1");
+        let (s2, p2) = sample_pair("u1", "s2", "h2");
+        let (s3, p3) = sample_pair("u2", "s3", "h3");
+
+        cache.insert(s1, p1);
+        cache.insert(s2, p2);
+        // Touch h1 so h2 becomes LRU.
+        assert!(cache.get("h1").is_some());
+        cache.insert(s3, p3);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("h2").is_none());
+        assert!(cache.get("h1").is_some());
+        assert!(cache.get("h3").is_some());
+
+        cache.invalidate_user("u1");
+        assert!(cache.get("h1").is_none());
+        assert!(cache.get("h3").is_some());
+
+        cache.invalidate_session_id("s3");
+        assert!(cache.is_empty());
+    }
+}

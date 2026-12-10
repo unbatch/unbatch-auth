@@ -26,6 +26,11 @@ pub enum AuditEventType {
     AuthLogout,
     AuthMfaOk,
     AuthMfaFail,
+    AuthMfaEnabled,
+    AuthMfaDisabled,
+    AuthPasswordChanged,
+    AuthTokenCreated,
+    AuthTokenRevoked,
     AuthKzEdsOk,
     AuthKzEdsFail,
     AuthLockout,
@@ -42,6 +47,11 @@ impl AuditEventType {
             Self::AuthLogout => "AUTH_LOGOUT",
             Self::AuthMfaOk => "AUTH_MFA_OK",
             Self::AuthMfaFail => "AUTH_MFA_FAIL",
+            Self::AuthMfaEnabled => "AUTH_MFA_ENABLED",
+            Self::AuthMfaDisabled => "AUTH_MFA_DISABLED",
+            Self::AuthPasswordChanged => "AUTH_PASSWORD_CHANGED",
+            Self::AuthTokenCreated => "AUTH_TOKEN_CREATED",
+            Self::AuthTokenRevoked => "AUTH_TOKEN_REVOKED",
             Self::AuthKzEdsOk => "AUTH_KZ_EDS_OK",
             Self::AuthKzEdsFail => "AUTH_KZ_EDS_FAIL",
             Self::AuthLockout => "AUTH_LOCKOUT",
@@ -58,6 +68,11 @@ impl AuditEventType {
             Self::AuthLogout => "Session Logged Out",
             Self::AuthMfaOk => "MFA Verification Succeeded",
             Self::AuthMfaFail => "MFA Verification Failed",
+            Self::AuthMfaEnabled => "MFA Enabled",
+            Self::AuthMfaDisabled => "MFA Disabled",
+            Self::AuthPasswordChanged => "Password Changed",
+            Self::AuthTokenCreated => "API Token Created",
+            Self::AuthTokenRevoked => "API Token Revoked",
             Self::AuthKzEdsOk => "KZ EDS Authentication Succeeded",
             Self::AuthKzEdsFail => "KZ EDS Authentication Failed",
             Self::AuthLockout => "Account Lockout Triggered",
@@ -69,8 +84,12 @@ impl AuditEventType {
     #[must_use]
     pub fn default_severity(self) -> u8 {
         match self {
-            Self::AuthLoginOk | Self::AuthLogout | Self::AuthMfaOk | Self::AuthKzEdsOk => 3,
-            Self::AuthSessionRevoked => 4,
+            Self::AuthLoginOk | Self::AuthLogout | Self::AuthMfaOk | Self::AuthMfaEnabled | Self::AuthKzEdsOk => 3,
+            Self::AuthSessionRevoked
+            | Self::AuthPasswordChanged
+            | Self::AuthMfaDisabled
+            | Self::AuthTokenCreated
+            | Self::AuthTokenRevoked => 4,
             Self::AuthLoginFail | Self::AuthMfaFail | Self::AuthKzEdsFail | Self::AuthAccessDenied => 6,
             Self::AuthLockout => 8,
         }
@@ -195,6 +214,89 @@ impl AuditEvent {
     pub fn with_actor_attribute(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.actor_attributes.insert(key.into(), value.into());
         self
+    }
+
+    /// Sanitizes `self.details` in place, redacting values whose keys look like credentials
+    /// and stripping embedded URL userinfo passwords as defense-in-depth before persistence or SIEM emission.
+    pub fn sanitize_details(&mut self) {
+        sanitize_audit_details(&mut self.details);
+    }
+}
+
+const MAX_AUDIT_DETAIL_VAL_BYTES: usize = 512;
+
+fn is_safe_audit_metadata_key(lower: &str) -> bool {
+    matches!(
+        lower,
+        "password_changed"
+            | "has_password"
+            | "recovery_codes_issued"
+            | "must_change_password"
+            | "totp_enabled"
+            | "token_prefix"
+            | "token_id"
+    )
+}
+
+fn is_sensitive_audit_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if is_safe_audit_metadata_key(&lower) {
+        return false;
+    }
+    const PATTERNS: &[&str] = &[
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "master_key",
+        "private_key",
+        "cookie",
+        "authorization",
+        "totp_secret",
+        "recovery_code",
+        "credential",
+        "api_key",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+fn strip_url_password(raw: &str) -> String {
+    let Some(scheme_end) = raw.find("://") else {
+        return raw.to_owned();
+    };
+    let after_scheme = &raw[scheme_end + 3..];
+    let authority_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return raw.to_owned();
+    };
+    let userinfo = &authority[..at_pos];
+    let Some(colon_pos) = userinfo.find(':') else {
+        return raw.to_owned();
+    };
+    let user = &userinfo[..colon_pos];
+    let host_and_rest = &after_scheme[at_pos + 1..];
+    format!("{}{user}@{host_and_rest}", &raw[..scheme_end + 3])
+}
+
+/// Redacts sensitive credential keys and strips embedded URL passwords from audit detail maps.
+pub fn sanitize_audit_details(details: &mut BTreeMap<String, String>) {
+    for (k, v) in details.iter_mut() {
+        if is_sensitive_audit_key(k) {
+            *v = "[REDACTED]".to_owned();
+            continue;
+        }
+        if v.contains("://") {
+            *v = strip_url_password(v);
+        }
+        if v.len() > MAX_AUDIT_DETAIL_VAL_BYTES {
+            let mut end = MAX_AUDIT_DETAIL_VAL_BYTES;
+            while end > 0 && !v.is_char_boundary(end) {
+                end -= 1;
+            }
+            v.truncate(end);
+            v.push_str("...");
+        }
     }
 }
 
@@ -482,5 +584,19 @@ mod tests {
         let before = dispatcher.dropped_count();
         dispatcher.emit(ev).await.unwrap();
         assert_eq!(dispatcher.dropped_count(), before + 2);
+    }
+
+    #[test]
+    fn sanitize_audit_details_redacts_secrets_and_strips_url_passwords() {
+        let mut ev = AuditEvent::new(AuditEventType::AuthTokenCreated, AuditOutcome::Success)
+            .with_detail("raw_token", "ubt_supersecret")
+            .with_detail("token_prefix", "ubt_abcd1234")
+            .with_detail("password", "hunter2")
+            .with_detail("db_url", "postgres://app:secret_pw@pg.internal:5432/auth");
+        ev.sanitize_details();
+        assert_eq!(ev.details.get("raw_token").map(String::as_str), Some("[REDACTED]"));
+        assert_eq!(ev.details.get("password").map(String::as_str), Some("[REDACTED]"));
+        assert_eq!(ev.details.get("token_prefix").map(String::as_str), Some("ubt_abcd1234"));
+        assert_eq!(ev.details.get("db_url").map(String::as_str), Some("postgres://app@pg.internal:5432/auth"));
     }
 }

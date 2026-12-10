@@ -79,6 +79,12 @@ pub struct Principal {
     /// Arbitrary product-defined attributes (e.g., `region_code`, `branch_id`, optional `iin`/`bin`).
     #[serde(default)]
     pub attributes: BTreeMap<String, String>,
+    /// Indicates whether the user must change their local password before accessing full application routes.
+    #[serde(default)]
+    pub must_change_password: bool,
+    /// Granted scopes when authenticated via [`AuthMethod::ApiToken`]; `None` for interactive sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_scopes: Option<BTreeSet<String>>,
     pub auth_method: AuthMethod,
     /// Authentication Methods References (e.g., `[Pwd, Otp]` or `[KzEdsNcalayer]`).
     #[serde(default)]
@@ -122,6 +128,8 @@ impl Principal {
             groups: BTreeSet::new(),
             roles: BTreeSet::new(),
             attributes: BTreeMap::new(),
+            must_change_password: false,
+            token_scopes: None,
             auth_method,
             amr,
             amr_verified_at,
@@ -147,6 +155,22 @@ impl Principal {
     #[must_use]
     pub fn has_role(&self, role: &str) -> bool {
         self.roles.contains(role)
+    }
+
+    /// Returns `true` if the principal was authenticated via [`AuthMethod::ApiToken`].
+    #[must_use]
+    pub fn is_api_token(&self) -> bool {
+        self.auth_method == AuthMethod::ApiToken
+    }
+
+    /// Returns `true` if the principal satisfies `required_scope`: always `true` for interactive
+    /// sessions (`token_scopes == None`), or checks membership for scoped API tokens.
+    #[must_use]
+    pub fn has_scope(&self, required_scope: &str) -> bool {
+        match &self.token_scopes {
+            None => true,
+            Some(scopes) => scopes.contains(required_scope),
+        }
     }
 
     /// Returns `true` if the session was authenticated with the given `Amr`
@@ -257,6 +281,9 @@ pub struct UserRecord {
     /// Keyed HMAC-SHA256 hashes of one-time recovery codes (`hmac:<salt_hex>:<mac_hex>`).
     #[serde(default)]
     pub recovery_hashes: Vec<String>,
+    /// Requires the user to change their local password on next login.
+    #[serde(default)]
+    pub must_change_password: bool,
     pub disabled: bool,
     pub failed_attempts: u32,
     pub locked_until: Option<i64>,
@@ -281,6 +308,7 @@ impl fmt::Debug for UserRecord {
             .field("totp_enabled", &self.totp_enabled)
             .field("totp_last_step", &self.totp_last_step)
             .field("recovery_hashes_count", &self.recovery_hashes.len())
+            .field("must_change_password", &self.must_change_password)
             .field("disabled", &self.disabled)
             .field("failed_attempts", &self.failed_attempts)
             .field("locked_until", &self.locked_until)
@@ -309,6 +337,7 @@ impl UserRecord {
             totp_enabled: false,
             totp_last_step: None,
             recovery_hashes: Vec::new(),
+            must_change_password: false,
             disabled: false,
             failed_attempts: 0,
             locked_until: None,
@@ -330,6 +359,14 @@ pub struct SessionRecord {
     /// `UserRecord::attributes` during live session refreshes without persisting onto `UserRecord`.
     #[serde(default)]
     pub session_attributes: BTreeMap<String, String>,
+    /// Optional logical provider name/slug (e.g., OIDC provider or LDAP directory slug) used for
+    /// RP-Initiated Logout and provider-aware re-authentication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
+    /// Optional AEAD-encrypted session secret (e.g., OIDC `id_token_hint` for RP-Initiated Logout)
+    /// encrypted under `MasterKey` with AAD = `session_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_secret_enc: Option<String>,
     pub created_at: i64,
     pub last_seen_at: i64,
     pub idle_expires_at: i64,
@@ -345,6 +382,8 @@ impl fmt::Debug for SessionRecord {
             .field("session_id", &self.session_id)
             .field("token_hash", &"[REDACTED]")
             .field("user_id", &self.user_id)
+            .field("provider_name", &self.provider_name)
+            .field("has_session_secret", &self.session_secret_enc.is_some())
             .field("created_at", &self.created_at)
             .field("last_seen_at", &self.last_seen_at)
             .field("idle_expires_at", &self.idle_expires_at)
@@ -373,6 +412,8 @@ impl SessionRecord {
             user_id: user_id.into(),
             principal_snapshot,
             session_attributes: BTreeMap::new(),
+            provider_name: None,
+            session_secret_enc: None,
             created_at,
             last_seen_at: created_at,
             idle_expires_at,

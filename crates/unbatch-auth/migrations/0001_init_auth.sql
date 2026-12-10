@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS auth_users (
     totp_enabled        BOOLEAN NOT NULL DEFAULT FALSE,
     totp_last_step      BIGINT,
     recovery_hashes_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
     disabled            BOOLEAN NOT NULL DEFAULT FALSE,
     failed_attempts     INTEGER NOT NULL DEFAULT 0,
     locked_until        BIGINT,
@@ -41,6 +42,8 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     user_id             TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
     principal_json      JSONB NOT NULL,
     session_attrs_json  JSONB NOT NULL DEFAULT '{}'::jsonb,
+    provider_name       TEXT,
+    session_secret_enc  TEXT,
     ip_addr             TEXT,
     user_agent          TEXT,
     created_at          BIGINT NOT NULL,
@@ -85,3 +88,30 @@ CREATE TABLE IF NOT EXISTS auth_audit_log (
 
 CREATE INDEX IF NOT EXISTS idx_auth_audit_log_ts ON auth_audit_log (ts_ms);
 CREATE INDEX IF NOT EXISTS idx_auth_audit_log_actor ON auth_audit_log (actor_user_id, ts_ms);
+
+-- Idempotent additive schema upgrades for pre-existing installations.
+ALTER TABLE auth_users
+    ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE;
+
+ALTER TABLE auth_sessions
+    ADD COLUMN IF NOT EXISTS provider_name TEXT,
+    ADD COLUMN IF NOT EXISTS session_secret_enc TEXT;
+
+-- Scoped personal / service API tokens (`feature = "api-tokens"`).
+-- Stores ONLY `SHA-256(raw_token)` (`token_hash`), never plaintext secrets.
+CREATE TABLE IF NOT EXISTS auth_api_tokens (
+    id                  TEXT PRIMARY KEY,
+    user_id             TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+    name                TEXT NOT NULL,
+    token_prefix        TEXT NOT NULL,
+    token_hash          TEXT NOT NULL UNIQUE,
+    scopes_json         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    last_used_at        BIGINT,
+    expires_at          BIGINT,
+    revoked_at          BIGINT,
+    created_at          BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_api_tokens_user_id
+    ON auth_api_tokens (user_id)
+    WHERE revoked_at IS NULL;

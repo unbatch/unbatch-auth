@@ -9,6 +9,9 @@ use crate::crypto::now_unix_secs;
 use crate::error::AuthError;
 use crate::principal::{SessionRecord, UserRecord};
 
+#[cfg(feature = "api-tokens")]
+use crate::api_tokens::{ApiTokenRecord, ApiTokenStore};
+
 const MEMORY_STORE_EVICT_THRESHOLD: usize = 10_000;
 
 /// Typed active challenge record stored in [`ChallengeStore`].
@@ -89,6 +92,30 @@ pub trait UserStore: Send + Sync {
 
     async fn update_password_hash(&self, user_id: &str, password_hash: String) -> Result<(), AuthError>;
 
+    /// Atomically updates `password_hash`, clears `must_change_password`, and resets login failure
+    /// counters (`failed_attempts = 0`, `locked_until = None`).
+    async fn update_password_and_clear_must_change(
+        &self,
+        user_id: &str,
+        password_hash: String,
+    ) -> Result<(), AuthError> {
+        self.update_password_hash(user_id, password_hash).await?;
+        self.reset_login_failures(user_id).await
+    }
+
+    /// Returns `true` if at least one user exists holding `role` (case-insensitive check recommended).
+    /// Used by idempotent admin bootstrap (`AuthService::ensure_bootstrap_admin`).
+    async fn has_user_with_role(&self, role: &str) -> Result<bool, AuthError> {
+        let _ = role;
+        Err(AuthError::storage("UserStore::has_user_with_role is not implemented by this store"))
+    }
+
+    /// Atomically disables TOTP and wipes `totp_secret_enc`, `totp_last_step`, and `recovery_hashes`.
+    async fn clear_totp(&self, user_id: &str) -> Result<(), AuthError> {
+        self.enable_totp(user_id, false).await?;
+        self.replace_recovery_hashes(user_id, Vec::new()).await
+    }
+
     /// Increments `failed_attempts` and optionally sets `locked_until`. Returns the updated failure count.
     async fn record_login_failure(
         &self,
@@ -144,6 +171,16 @@ pub trait SessionStore: Send + Sync {
         now_unix: i64,
     ) -> Result<bool, AuthError>;
     async fn revoke_all_user_sessions(&self, user_id: &str, revoked_at: i64) -> Result<u64, AuthError>;
+    /// Revokes all active sessions belonging to `user_id` EXCEPT `keep_session_id`.
+    async fn revoke_other_user_sessions(
+        &self,
+        user_id: &str,
+        keep_session_id: &str,
+        revoked_at: i64,
+    ) -> Result<u64, AuthError> {
+        let _ = (user_id, keep_session_id, revoked_at);
+        Ok(0)
+    }
     async fn purge_expired(&self, now_unix: i64) -> Result<u64, AuthError>;
 }
 
@@ -213,6 +250,8 @@ pub struct MemoryAuthStore {
     users: RwLock<HashMap<String, UserRecord>>,
     sessions: RwLock<HashMap<String, SessionRecord>>,
     challenges: RwLock<HashMap<String, ChallengeEntry>>,
+    #[cfg(feature = "api-tokens")]
+    api_tokens: RwLock<HashMap<String, ApiTokenRecord>>,
 }
 
 impl fmt::Debug for MemoryAuthStore {
@@ -358,6 +397,37 @@ impl UserStore for MemoryAuthStore {
         let mut guard = self.users.write().map_err(|_| AuthError::storage("lock poisoned"))?;
         let user = guard.get_mut(user_id).ok_or_else(|| AuthError::storage(format!("user not found: {user_id}")))?;
         user.password_hash = Some(password_hash);
+        user.updated_at = now_unix_secs();
+        Ok(())
+    }
+
+    async fn update_password_and_clear_must_change(
+        &self,
+        user_id: &str,
+        password_hash: String,
+    ) -> Result<(), AuthError> {
+        let mut guard = self.users.write().map_err(|_| AuthError::storage("lock poisoned"))?;
+        let user = guard.get_mut(user_id).ok_or_else(|| AuthError::storage(format!("user not found: {user_id}")))?;
+        user.password_hash = Some(password_hash);
+        user.must_change_password = false;
+        user.failed_attempts = 0;
+        user.locked_until = None;
+        user.updated_at = now_unix_secs();
+        Ok(())
+    }
+
+    async fn has_user_with_role(&self, role: &str) -> Result<bool, AuthError> {
+        let guard = self.users.read().map_err(|_| AuthError::storage("lock poisoned"))?;
+        Ok(guard.values().any(|u| !u.disabled && u.roles.iter().any(|r| r.eq_ignore_ascii_case(role))))
+    }
+
+    async fn clear_totp(&self, user_id: &str) -> Result<(), AuthError> {
+        let mut guard = self.users.write().map_err(|_| AuthError::storage("lock poisoned"))?;
+        let user = guard.get_mut(user_id).ok_or_else(|| AuthError::storage(format!("user not found: {user_id}")))?;
+        user.totp_enabled = false;
+        user.totp_secret_enc = None;
+        user.totp_last_step = None;
+        user.recovery_hashes.clear();
         user.updated_at = now_unix_secs();
         Ok(())
     }
@@ -536,6 +606,23 @@ impl SessionStore for MemoryAuthStore {
         Ok(count)
     }
 
+    async fn revoke_other_user_sessions(
+        &self,
+        user_id: &str,
+        keep_session_id: &str,
+        revoked_at: i64,
+    ) -> Result<u64, AuthError> {
+        let mut guard = self.sessions.write().map_err(|_| AuthError::storage("lock poisoned"))?;
+        let mut count = 0u64;
+        for s in guard.values_mut() {
+            if s.user_id == user_id && s.session_id != keep_session_id && s.revoked_at.is_none() {
+                s.revoked_at = Some(revoked_at);
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     async fn purge_expired(&self, now_unix: i64) -> Result<u64, AuthError> {
         let mut guard = self.sessions.write().map_err(|_| AuthError::storage("lock poisoned"))?;
         let before = guard.len();
@@ -649,6 +736,79 @@ impl ChallengeStore for MemoryAuthStore {
     }
 }
 
+#[cfg(feature = "api-tokens")]
+#[async_trait]
+impl ApiTokenStore for MemoryAuthStore {
+    async fn create_api_token(&self, record: ApiTokenRecord) -> Result<(), AuthError> {
+        let mut guard = self.api_tokens.write().map_err(|_| AuthError::storage("lock poisoned"))?;
+        if guard.contains_key(&record.id) || guard.values().any(|t| t.token_hash == record.token_hash) {
+            return Err(AuthError::storage("API token already exists"));
+        }
+        guard.insert(record.id.clone(), record);
+        Ok(())
+    }
+
+    async fn find_api_token_by_hash(&self, token_hash: &str) -> Result<Option<ApiTokenRecord>, AuthError> {
+        let guard = self.api_tokens.read().map_err(|_| AuthError::storage("lock poisoned"))?;
+        Ok(guard.values().find(|t| t.token_hash == token_hash).cloned())
+    }
+
+    async fn list_api_tokens_for_user(&self, user_id: &str) -> Result<Vec<ApiTokenRecord>, AuthError> {
+        let guard = self.api_tokens.read().map_err(|_| AuthError::storage("lock poisoned"))?;
+        let mut items: Vec<ApiTokenRecord> = guard.values().filter(|t| t.user_id == user_id).cloned().collect();
+        items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(items)
+    }
+
+    async fn list_all_api_tokens(&self) -> Result<Vec<ApiTokenRecord>, AuthError> {
+        let guard = self.api_tokens.read().map_err(|_| AuthError::storage("lock poisoned"))?;
+        let mut items: Vec<ApiTokenRecord> = guard.values().cloned().collect();
+        items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(items)
+    }
+
+    async fn touch_api_token(&self, token_id: &str, last_used_at: i64) -> Result<(), AuthError> {
+        let mut guard = self.api_tokens.write().map_err(|_| AuthError::storage("lock poisoned"))?;
+        if let Some(tok) = guard.get_mut(token_id) {
+            tok.last_used_at = Some(last_used_at);
+        }
+        Ok(())
+    }
+
+    async fn revoke_api_token(
+        &self,
+        token_id: &str,
+        owner_user_id: Option<&str>,
+        revoked_at: i64,
+    ) -> Result<Option<ApiTokenRecord>, AuthError> {
+        let mut guard = self.api_tokens.write().map_err(|_| AuthError::storage("lock poisoned"))?;
+        let Some(tok) = guard.get_mut(token_id) else {
+            return Ok(None);
+        };
+        if let Some(owner) = owner_user_id
+            && tok.user_id != owner
+        {
+            return Ok(None);
+        }
+        if tok.revoked_at.is_none() {
+            tok.revoked_at = Some(revoked_at);
+        }
+        Ok(Some(tok.clone()))
+    }
+
+    async fn revoke_all_user_api_tokens(&self, user_id: &str, revoked_at: i64) -> Result<u64, AuthError> {
+        let mut guard = self.api_tokens.write().map_err(|_| AuthError::storage("lock poisoned"))?;
+        let mut count = 0u64;
+        for tok in guard.values_mut() {
+            if tok.user_id == user_id && tok.revoked_at.is_none() {
+                tok.revoked_at = Some(revoked_at);
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -668,6 +828,8 @@ mod tests {
             groups: BTreeSet::new(),
             roles: BTreeSet::new(),
             attributes: BTreeMap::new(),
+            must_change_password: false,
+            token_scopes: None,
             auth_method: AuthMethod::Local,
             amr: vec![Amr::Pwd],
             amr_verified_at: BTreeMap::from([(Amr::Pwd, 1_000)]),
@@ -681,6 +843,8 @@ mod tests {
             user_id: "u1".into(),
             principal_snapshot: principal,
             session_attributes: BTreeMap::new(),
+            provider_name: None,
+            session_secret_enc: None,
             created_at: 1_000,
             last_seen_at: 1_000,
             idle_expires_at: 2_000,

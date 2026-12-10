@@ -463,24 +463,54 @@ impl AuditSink for UdpCefSink {
     }
 }
 
-/// TCP Syslog/CEF sink (newline-delimited RFC 5424 frames) with bounded I/O timeouts
-/// and persistent connection reuse (automatically reconnecting once on broken pipe).
+/// Syslog framing mode for TCP and TLS SIEM transports (RFC 6587 / RFC 5425).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiemFraming {
+    /// RFC 5425 / RFC 6587 §3.4.1 octet-counting (`<byte_len> <msg>`).
+    OctetCounted,
+    /// RFC 6587 §3.4.2 non-transparent newline-delimited (`<msg>\n`).
+    Newline,
+}
+
+impl SiemFraming {
+    #[must_use]
+    pub fn frame(self, msg: &str) -> String {
+        match self {
+            Self::OctetCounted => format!("{} {msg}", msg.len()),
+            Self::Newline => format!("{msg}\n"),
+        }
+    }
+}
+
+/// TCP Syslog/CEF sink (RFC 5424 frames) with configurable framing (default newline-delimited),
+/// bounded I/O timeouts, and persistent connection reuse (automatically reconnecting once on broken pipe).
 pub struct TcpCefSink {
     target: String,
     formatter: CefFormatter,
+    framing: SiemFraming,
     conn: Mutex<Option<TcpStream>>,
 }
 
 impl fmt::Debug for TcpCefSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TcpCefSink").field("target", &self.target).finish_non_exhaustive()
+        f.debug_struct("TcpCefSink")
+            .field("target", &self.target)
+            .field("framing", &self.framing)
+            .finish_non_exhaustive()
     }
 }
 
 impl TcpCefSink {
     #[must_use]
     pub fn new(target: impl Into<String>, formatter: CefFormatter) -> Self {
-        Self { target: target.into(), formatter, conn: Mutex::new(None) }
+        Self { target: target.into(), formatter, framing: SiemFraming::Newline, conn: Mutex::new(None) }
+    }
+
+    #[must_use]
+    pub fn with_framing(mut self, framing: SiemFraming) -> Self {
+        self.framing = framing;
+        self
     }
 
     async fn connect(&self) -> Result<TcpStream, AuthError> {
@@ -494,9 +524,9 @@ impl TcpCefSink {
 #[async_trait]
 impl AuditSink for TcpCefSink {
     async fn emit(&self, event: AuditEvent) -> Result<(), AuthError> {
-        let mut msg = self.formatter.format_syslog_rfc5424(&event);
-        msg.push('\n');
-        let bytes = msg.as_bytes();
+        let msg = self.formatter.format_syslog_rfc5424(&event);
+        let framed = self.framing.frame(&msg);
+        let bytes = framed.as_bytes();
 
         let mut guard = self.conn.lock().await;
         for attempt in 0..2 {
@@ -542,13 +572,15 @@ impl AuditSink for TcpCefSink {
     }
 }
 
-/// TLS Syslog/CEF sink (RFC 5425 over rustls with optional custom CA), bounded I/O timeouts,
-/// and persistent connection reuse (automatically reconnecting once on broken pipe).
+/// TLS Syslog/CEF sink (RFC 5425 over rustls with optional custom CA), configurable framing
+/// (default RFC 5425 octet-counting), bounded I/O timeouts, and persistent connection reuse
+/// (automatically reconnecting once on broken pipe).
 pub struct TlsCefSink {
     target: String,
     server_name_raw: String,
     server_name: rustls_pki_types::ServerName<'static>,
     formatter: CefFormatter,
+    framing: SiemFraming,
     connector: TlsConnector,
     conn: Mutex<Option<TlsStream<TcpStream>>>,
 }
@@ -558,6 +590,7 @@ impl fmt::Debug for TlsCefSink {
         f.debug_struct("TlsCefSink")
             .field("target", &self.target)
             .field("server_name", &self.server_name_raw)
+            .field("framing", &self.framing)
             .finish_non_exhaustive()
     }
 }
@@ -578,9 +611,16 @@ impl TlsCefSink {
             server_name_raw,
             server_name: parsed_name,
             formatter,
+            framing: SiemFraming::OctetCounted,
             connector: TlsConnector::from(Arc::new(config)),
             conn: Mutex::new(None),
         })
+    }
+
+    #[must_use]
+    pub fn with_framing(mut self, framing: SiemFraming) -> Self {
+        self.framing = framing;
+        self
     }
 
     async fn connect(&self) -> Result<TlsStream<TcpStream>, AuthError> {
@@ -599,8 +639,7 @@ impl TlsCefSink {
 impl AuditSink for TlsCefSink {
     async fn emit(&self, event: AuditEvent) -> Result<(), AuthError> {
         let msg = self.formatter.format_syslog_rfc5424(&event);
-        // RFC 5425 octet-counting framing: "<len> <syslog-msg>"
-        let frame = format!("{} {msg}", msg.len());
+        let frame = self.framing.frame(&msg);
         let bytes = frame.as_bytes();
 
         let mut guard = self.conn.lock().await;

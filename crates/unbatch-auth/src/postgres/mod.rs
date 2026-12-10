@@ -1,14 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime, Timeouts};
 use serde_json::Value;
+use tokio::task::JoinHandle;
 use tokio_postgres::config::SslMode;
-use tokio_postgres::{Config as PgConfig, NoTls, Row};
+use tokio_postgres::{AsyncMessage, Config as PgConfig, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
+#[cfg(feature = "api-tokens")]
+use crate::api_tokens::{ApiTokenRecord, ApiTokenStore};
 use crate::audit::{AuditEvent, AuditSink};
+use crate::cache::SessionCache;
 use crate::crypto::now_unix_secs;
 use crate::error::AuthError;
 use crate::principal::{Principal, SessionRecord, UserRecord};
@@ -34,13 +39,64 @@ impl std::fmt::Debug for PgAuthStore {
     }
 }
 
+/// Maps standard libpq `sslmode=verify-full` and `sslmode=verify-ca` to `sslmode=require`
+/// so `tokio-postgres 0.7` accepts standard enterprise/Kubernetes PostgreSQL URLs while
+/// delegating full certificate chain and hostname verification to `rustls`.
+#[must_use]
+pub fn normalize_pg_sslmode(url: &str) -> String {
+    if url.contains("://") {
+        let Some(q) = url.find('?') else {
+            return url.to_owned();
+        };
+        let (prefix, after_q) = url.split_at(q + 1);
+        let (query, frag) = match after_q.find('#') {
+            Some(h) => after_q.split_at(h),
+            None => (after_q, ""),
+        };
+        let mut out = String::with_capacity(url.len());
+        out.push_str(prefix);
+        for (i, part) in query.split('&').enumerate() {
+            if i > 0 {
+                out.push('&');
+            }
+            if let Some((k, v)) = part.split_once('=')
+                && k.eq_ignore_ascii_case("sslmode")
+                && (v.eq_ignore_ascii_case("verify-full") || v.eq_ignore_ascii_case("verify-ca"))
+            {
+                out.push_str(k);
+                out.push_str("=require");
+            } else {
+                out.push_str(part);
+            }
+        }
+        out.push_str(frag);
+        out
+    } else {
+        url.split_whitespace()
+            .map(|tok| {
+                if let Some((k, v)) = tok.split_once('=')
+                    && k.eq_ignore_ascii_case("sslmode")
+                    && (v.eq_ignore_ascii_case("verify-full") || v.eq_ignore_ascii_case("verify-ca"))
+                {
+                    format!("{k}=require")
+                } else {
+                    tok.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
 impl PgAuthStore {
     /// Connects to PostgreSQL using a connection URL (`postgres://...`).
     ///
     /// Security invariants:
+    /// - Accepts standard libpq `sslmode=verify-full` and `sslmode=verify-ca` (normalizing to
+    ///   `SslMode::Require` over `rustls` which validates chain + hostname).
     /// - When `use_tls == true`: rejects `sslmode=disable` in the URL and forces `SslMode::Require`
     ///   (eliminating MITM plaintext downgrade under `tokio-postgres`'s default `SslMode::Prefer`).
-    /// - When `use_tls == false`: rejects `sslmode=require` in the URL to avoid misconfiguration.
+    /// - When `use_tls == false`: rejects `sslmode=require`/`verify-ca`/`verify-full` in the URL.
     /// - Configures pool `wait`/`create`/`recycle` timeouts with `Runtime::Tokio1` and a default
     ///   10s TCP `connect_timeout`.
     pub fn connect(
@@ -49,8 +105,10 @@ impl PgAuthStore {
         extra_ca_pem: Option<&str>,
         max_pool_size: usize,
     ) -> Result<Self, AuthError> {
-        let mut pg_cfg: PgConfig =
-            database_url.parse().map_err(|e| AuthError::config_with_source("invalid PostgreSQL connection URL", e))?;
+        let normalized_url = normalize_pg_sslmode(database_url);
+        let mut pg_cfg: PgConfig = normalized_url
+            .parse()
+            .map_err(|e| AuthError::config_with_source("invalid PostgreSQL connection URL", e))?;
 
         if pg_cfg.get_connect_timeout().is_none() {
             pg_cfg.connect_timeout(Duration::from_secs(10));
@@ -114,8 +172,139 @@ impl PgAuthStore {
         Ok(())
     }
 
+    /// Broadcasts a single session-token cache invalidation (`t:<token_hash>`) via `pg_notify`
+    /// so sibling HA replicas listening on `channel` evict the entry immediately.
+    pub async fn notify_invalidate_token(&self, channel: &str, token_hash: &str) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let payload = format!("t:{token_hash}");
+        client.execute("SELECT pg_notify($1, $2)", &[&channel, &payload]).await.map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    /// Broadcasts a per-user cache invalidation (`u:<user_id>`) via `pg_notify`
+    /// so sibling HA replicas listening on `channel` evict all sessions for `user_id`.
+    pub async fn notify_invalidate_user(&self, channel: &str, user_id: &str) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let payload = format!("u:{user_id}");
+        client.execute("SELECT pg_notify($1, $2)", &[&channel, &payload]).await.map_err(map_pg_err)?;
+        Ok(())
+    }
+
     async fn client(&self) -> Result<deadpool_postgres::Object, AuthError> {
         self.pool.get().await.map_err(|e| AuthError::storage_with_source("pg pool error", e))
+    }
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Spawns a resilient background PostgreSQL `LISTEN` subscriber that automatically reconnects
+/// with exponential backoff and evicts entries from `cache` on every `u:<user_id>` or
+/// `t:<token_hash>` notification delivered to `channel`.
+///
+/// Aborting the returned [`JoinHandle`] terminates the inner connection driver task immediately.
+///
+/// # Errors
+/// Returns [`AuthError::Config`] if `channel` is not a valid ASCII identifier (`[A-Za-z0-9_]+`)
+/// or if `database_url` / TLS configuration is invalid.
+pub fn spawn_pg_cache_invalidation_listener(
+    database_url: &str,
+    use_tls: bool,
+    extra_ca_pem: Option<&str>,
+    channel: &str,
+    cache: Arc<SessionCache>,
+) -> Result<JoinHandle<()>, AuthError> {
+    if channel.is_empty() || channel.len() > 63 || !channel.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(AuthError::config("PostgreSQL LISTEN channel must be 1..=63 ASCII alphanumeric/'_' characters"));
+    }
+    let normalized = normalize_pg_sslmode(database_url);
+    let mut pg_cfg: PgConfig =
+        normalized.parse().map_err(|e| AuthError::config_with_source("invalid PostgreSQL connection URL", e))?;
+    if pg_cfg.get_connect_timeout().is_none() {
+        pg_cfg.connect_timeout(Duration::from_secs(10));
+    }
+    let tls_cfg = if use_tls {
+        if pg_cfg.get_ssl_mode() == SslMode::Disable {
+            return Err(AuthError::config(
+                "PostgreSQL URL sets sslmode=disable while use_tls=true; refusing plaintext downgrade",
+            ));
+        }
+        pg_cfg.ssl_mode(SslMode::Require);
+        Some(build_rustls_client_config(extra_ca_pem)?)
+    } else {
+        if pg_cfg.get_ssl_mode() == SslMode::Require {
+            return Err(AuthError::config("PostgreSQL URL requires TLS while use_tls=false"));
+        }
+        None
+    };
+
+    let listen_sql = format!("LISTEN {channel}");
+    Ok(tokio::spawn(async move {
+        let mut backoff = Duration::from_millis(250);
+        loop {
+            let connected = if let Some(rustls_cfg) = &tls_cfg {
+                let tls = MakeRustlsConnect::new(rustls_cfg.clone());
+                match pg_cfg.connect(tls).await {
+                    Ok((client, mut conn)) => {
+                        let c = Arc::clone(&cache);
+                        let driver = AbortOnDrop(tokio::spawn(async move {
+                            while let Some(msg) = std::future::poll_fn(|cx| conn.poll_message(cx)).await {
+                                match msg {
+                                    Ok(AsyncMessage::Notification(n)) => apply_cache_invalidation(&c, n.payload()),
+                                    Ok(_) => {}
+                                    Err(_) => break,
+                                }
+                            }
+                        }));
+                        Some((client, driver))
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                match pg_cfg.connect(NoTls).await {
+                    Ok((client, mut conn)) => {
+                        let c = Arc::clone(&cache);
+                        let driver = AbortOnDrop(tokio::spawn(async move {
+                            while let Some(msg) = std::future::poll_fn(|cx| conn.poll_message(cx)).await {
+                                match msg {
+                                    Ok(AsyncMessage::Notification(n)) => apply_cache_invalidation(&c, n.payload()),
+                                    Ok(_) => {}
+                                    Err(_) => break,
+                                }
+                            }
+                        }));
+                        Some((client, driver))
+                    }
+                    Err(_) => None,
+                }
+            };
+
+            if let Some((client, mut driver)) = connected
+                && client.batch_execute(&listen_sql).await.is_ok()
+            {
+                backoff = Duration::from_millis(250);
+                let _ = (&mut driver.0).await;
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = backoff.saturating_mul(2).min(Duration::from_secs(5));
+        }
+    }))
+}
+
+fn apply_cache_invalidation(cache: &SessionCache, payload: &str) {
+    if let Some(user_id) = payload.strip_prefix("u:")
+        && !user_id.is_empty()
+    {
+        cache.invalidate_user(user_id);
+    } else if let Some(token_hash) = payload.strip_prefix("t:")
+        && !token_hash.is_empty()
+    {
+        cache.invalidate_token(token_hash);
     }
 }
 
@@ -158,6 +347,7 @@ fn row_to_user(row: &Row) -> Result<UserRecord, AuthError> {
         totp_enabled: row.try_get("totp_enabled").map_err(map_pg_err)?,
         totp_last_step: row.try_get("totp_last_step").map_err(map_pg_err)?,
         recovery_hashes,
+        must_change_password: row.try_get("must_change_password").map_err(map_pg_err)?,
         disabled: row.try_get("disabled").map_err(map_pg_err)?,
         failed_attempts: u32::try_from(failed).unwrap_or(0),
         locked_until: row.try_get("locked_until").map_err(map_pg_err)?,
@@ -179,6 +369,8 @@ fn row_to_session(row: &Row) -> Result<SessionRecord, AuthError> {
         user_id: row.try_get("user_id").map_err(map_pg_err)?,
         principal_snapshot,
         session_attributes,
+        provider_name: row.try_get("provider_name").map_err(map_pg_err)?,
+        session_secret_enc: row.try_get("session_secret_enc").map_err(map_pg_err)?,
         created_at: row.try_get("created_at").map_err(map_pg_err)?,
         last_seen_at: row.try_get("last_seen_at").map_err(map_pg_err)?,
         idle_expires_at: row.try_get("idle_expires_at").map_err(map_pg_err)?,
@@ -193,7 +385,8 @@ macro_rules! user_select_cols {
     () => {
         "id, username, email, display_name, password_hash, external_provider, external_sub, \
          groups_json, roles_json, attrs_json, totp_secret_enc, totp_enabled, totp_last_step, \
-         recovery_hashes_json, disabled, failed_attempts, locked_until, created_at, updated_at"
+         recovery_hashes_json, must_change_password, disabled, failed_attempts, locked_until, \
+         created_at, updated_at"
     };
 }
 
@@ -268,8 +461,9 @@ impl UserStore for PgAuthStore {
                 "INSERT INTO auth_users (
                     id, username, email, display_name, password_hash, external_provider, external_sub,
                     groups_json, roles_json, attrs_json, totp_secret_enc, totp_enabled, totp_last_step,
-                    recovery_hashes_json, disabled, failed_attempts, locked_until, created_at, updated_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
+                    recovery_hashes_json, must_change_password, disabled, failed_attempts, locked_until,
+                    created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)",
                 &[
                     &user.id,
                     &user.username,
@@ -285,6 +479,7 @@ impl UserStore for PgAuthStore {
                     &user.totp_enabled,
                     &user.totp_last_step,
                     &rec,
+                    &user.must_change_password,
                     &user.disabled,
                     &failed,
                     &user.locked_until,
@@ -312,8 +507,8 @@ impl UserStore for PgAuthStore {
                     username=$2, email=$3, display_name=$4, password_hash=$5,
                     external_provider=$6, external_sub=$7, groups_json=$8, roles_json=$9,
                     attrs_json=$10, totp_secret_enc=$11, totp_enabled=$12, totp_last_step=$13,
-                    recovery_hashes_json=$14, disabled=$15, failed_attempts=$16, locked_until=$17,
-                    updated_at=$18
+                    recovery_hashes_json=$14, must_change_password=$15, disabled=$16,
+                    failed_attempts=$17, locked_until=$18, updated_at=$19
                  WHERE id = $1",
                 &[
                     &user.id,
@@ -330,6 +525,7 @@ impl UserStore for PgAuthStore {
                     &user.totp_enabled,
                     &user.totp_last_step,
                     &rec,
+                    &user.must_change_password,
                     &user.disabled,
                     &failed,
                     &user.locked_until,
@@ -423,6 +619,73 @@ impl UserStore for PgAuthStore {
             .execute(
                 "UPDATE auth_users SET password_hash = $2, updated_at = $3 WHERE id = $1",
                 &[&user_id, &password_hash, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        if rows == 0 {
+            return Err(AuthError::storage(format!("user not found: {user_id}")));
+        }
+        Ok(())
+    }
+
+    async fn update_password_and_clear_must_change(
+        &self,
+        user_id: &str,
+        password_hash: String,
+    ) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let now = now_unix_secs();
+        let rows = client
+            .execute(
+                "UPDATE auth_users
+                 SET password_hash = $2,
+                     must_change_password = FALSE,
+                     failed_attempts = 0,
+                     locked_until = NULL,
+                     updated_at = $3
+                 WHERE id = $1",
+                &[&user_id, &password_hash, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        if rows == 0 {
+            return Err(AuthError::storage(format!("user not found: {user_id}")));
+        }
+        Ok(())
+    }
+
+    async fn has_user_with_role(&self, role: &str) -> Result<bool, AuthError> {
+        let client = self.client().await?;
+        let row = client
+            .query_one(
+                "SELECT EXISTS(
+                    SELECT 1 FROM auth_users
+                    WHERE disabled = FALSE
+                      AND EXISTS (
+                          SELECT 1 FROM jsonb_array_elements_text(roles_json) AS r
+                          WHERE LOWER(r) = LOWER($1)
+                      )
+                 )",
+                &[&role],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        row.try_get(0).map_err(map_pg_err)
+    }
+
+    async fn clear_totp(&self, user_id: &str) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let now = now_unix_secs();
+        let rows = client
+            .execute(
+                "UPDATE auth_users
+                 SET totp_enabled = FALSE,
+                     totp_secret_enc = NULL,
+                     totp_last_step = NULL,
+                     recovery_hashes_json = '[]'::jsonb,
+                     updated_at = $2
+                 WHERE id = $1",
+                &[&user_id, &now],
             )
             .await
             .map_err(map_pg_err)?;
@@ -617,15 +880,18 @@ impl SessionStore for PgAuthStore {
         client
             .execute(
                 "INSERT INTO auth_sessions (
-                    id, token_hash, user_id, principal_json, session_attrs_json, ip_addr, user_agent,
-                    created_at, last_seen_at, idle_expires_at, absolute_expires_at, revoked_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                    id, token_hash, user_id, principal_json, session_attrs_json, provider_name,
+                    session_secret_enc, ip_addr, user_agent, created_at, last_seen_at,
+                    idle_expires_at, absolute_expires_at, revoked_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
                 &[
                     &session.session_id,
                     &session.token_hash,
                     &session.user_id,
                     &principal_json,
                     &session_attrs_json,
+                    &session.provider_name,
+                    &session.session_secret_enc,
                     &session.ip_addr,
                     &session.user_agent,
                     &session.created_at,
@@ -644,8 +910,9 @@ impl SessionStore for PgAuthStore {
         let client = self.client().await?;
         let row = client
             .query_opt(
-                "SELECT id, token_hash, user_id, principal_json, session_attrs_json, ip_addr, user_agent,
-                        created_at, last_seen_at, idle_expires_at, absolute_expires_at, revoked_at
+                "SELECT id, token_hash, user_id, principal_json, session_attrs_json, provider_name,
+                        session_secret_enc, ip_addr, user_agent, created_at, last_seen_at,
+                        idle_expires_at, absolute_expires_at, revoked_at
                  FROM auth_sessions WHERE token_hash = $1",
                 &[&token_hash],
             )
@@ -719,6 +986,24 @@ impl SessionStore for PgAuthStore {
             .execute(
                 "UPDATE auth_sessions SET revoked_at = $2 WHERE user_id = $1 AND revoked_at IS NULL",
                 &[&user_id, &revoked_at],
+            )
+            .await
+            .map_err(map_pg_err)
+    }
+
+    async fn revoke_other_user_sessions(
+        &self,
+        user_id: &str,
+        keep_session_id: &str,
+        revoked_at: i64,
+    ) -> Result<u64, AuthError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "UPDATE auth_sessions
+                 SET revoked_at = $3
+                 WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL",
+                &[&user_id, &keep_session_id, &revoked_at],
             )
             .await
             .map_err(map_pg_err)
@@ -876,6 +1161,152 @@ impl ChallengeStore for PgAuthStore {
     }
 }
 
+#[cfg(feature = "api-tokens")]
+fn row_to_api_token(row: &Row) -> Result<ApiTokenRecord, AuthError> {
+    let scopes_val: Value = row.try_get("scopes_json").map_err(map_pg_err)?;
+    let scopes: BTreeSet<String> =
+        serde_json::from_value(scopes_val).map_err(|e| map_json_err("corrupt scopes_json", e))?;
+    Ok(ApiTokenRecord {
+        id: row.try_get("id").map_err(map_pg_err)?,
+        user_id: row.try_get("user_id").map_err(map_pg_err)?,
+        name: row.try_get("name").map_err(map_pg_err)?,
+        token_prefix: row.try_get("token_prefix").map_err(map_pg_err)?,
+        token_hash: row.try_get("token_hash").map_err(map_pg_err)?,
+        scopes,
+        last_used_at: row.try_get("last_used_at").map_err(map_pg_err)?,
+        expires_at: row.try_get("expires_at").map_err(map_pg_err)?,
+        revoked_at: row.try_get("revoked_at").map_err(map_pg_err)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+    })
+}
+
+#[cfg(feature = "api-tokens")]
+#[async_trait]
+impl ApiTokenStore for PgAuthStore {
+    async fn create_api_token(&self, record: ApiTokenRecord) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let scopes_json = serde_json::to_value(&record.scopes).map_err(|e| map_json_err("serialize scopes", e))?;
+        client
+            .execute(
+                "INSERT INTO auth_api_tokens (
+                    id, user_id, name, token_prefix, token_hash, scopes_json,
+                    last_used_at, expires_at, revoked_at, created_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+                &[
+                    &record.id,
+                    &record.user_id,
+                    &record.name,
+                    &record.token_prefix,
+                    &record.token_hash,
+                    &scopes_json,
+                    &record.last_used_at,
+                    &record.expires_at,
+                    &record.revoked_at,
+                    &record.created_at,
+                ],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    async fn find_api_token_by_hash(&self, token_hash: &str) -> Result<Option<ApiTokenRecord>, AuthError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT id, user_id, name, token_prefix, token_hash, scopes_json,
+                        last_used_at, expires_at, revoked_at, created_at
+                 FROM auth_api_tokens WHERE token_hash = $1",
+                &[&token_hash],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_api_token).transpose()
+    }
+
+    async fn list_api_tokens_for_user(&self, user_id: &str) -> Result<Vec<ApiTokenRecord>, AuthError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT id, user_id, name, token_prefix, token_hash, scopes_json,
+                        last_used_at, expires_at, revoked_at, created_at
+                 FROM auth_api_tokens WHERE user_id = $1 ORDER BY created_at DESC",
+                &[&user_id],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_api_token).collect()
+    }
+
+    async fn list_all_api_tokens(&self) -> Result<Vec<ApiTokenRecord>, AuthError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT id, user_id, name, token_prefix, token_hash, scopes_json,
+                        last_used_at, expires_at, revoked_at, created_at
+                 FROM auth_api_tokens ORDER BY created_at DESC",
+                &[],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_api_token).collect()
+    }
+
+    async fn touch_api_token(&self, token_id: &str, last_used_at: i64) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        client
+            .execute("UPDATE auth_api_tokens SET last_used_at = $2 WHERE id = $1", &[&token_id, &last_used_at])
+            .await
+            .map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    async fn revoke_api_token(
+        &self,
+        token_id: &str,
+        owner_user_id: Option<&str>,
+        revoked_at: i64,
+    ) -> Result<Option<ApiTokenRecord>, AuthError> {
+        let client = self.client().await?;
+        let row = match owner_user_id {
+            Some(uid) => client
+                .query_opt(
+                    "UPDATE auth_api_tokens
+                         SET revoked_at = COALESCE(revoked_at, $3)
+                         WHERE id = $1 AND user_id = $2
+                         RETURNING id, user_id, name, token_prefix, token_hash, scopes_json,
+                                   last_used_at, expires_at, revoked_at, created_at",
+                    &[&token_id, &uid, &revoked_at],
+                )
+                .await
+                .map_err(map_pg_err)?,
+            None => client
+                .query_opt(
+                    "UPDATE auth_api_tokens
+                         SET revoked_at = COALESCE(revoked_at, $2)
+                         WHERE id = $1
+                         RETURNING id, user_id, name, token_prefix, token_hash, scopes_json,
+                                   last_used_at, expires_at, revoked_at, created_at",
+                    &[&token_id, &revoked_at],
+                )
+                .await
+                .map_err(map_pg_err)?,
+        };
+        row.as_ref().map(row_to_api_token).transpose()
+    }
+
+    async fn revoke_all_user_api_tokens(&self, user_id: &str, revoked_at: i64) -> Result<u64, AuthError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "UPDATE auth_api_tokens SET revoked_at = $2 WHERE user_id = $1 AND revoked_at IS NULL",
+                &[&user_id, &revoked_at],
+            )
+            .await
+            .map_err(map_pg_err)
+    }
+}
+
 #[async_trait]
 impl AuditSink for PgAuthStore {
     async fn emit(&self, event: AuditEvent) -> Result<(), AuthError> {
@@ -933,5 +1364,18 @@ mod tests {
         // Default URL (no sslmode) with use_tls=true upgrades to SslMode::Require cleanly.
         assert!(PgAuthStore::connect("postgres://user:pass@localhost/db", true, None, 4).is_ok());
         assert!(PgAuthStore::connect("postgres://user:pass@localhost/db", false, None, 4).is_ok());
+
+        // Standard libpq `sslmode=verify-full` and `verify-ca` normalize cleanly for rustls TLS,
+        // while being rejected when `use_tls = false`.
+        assert!(PgAuthStore::connect("postgres://user:pass@localhost/db?sslmode=verify-full", true, None, 4).is_ok());
+        assert!(PgAuthStore::connect("postgres://user:pass@localhost/db?sslmode=verify-ca", true, None, 4).is_ok());
+        assert_matches!(
+            PgAuthStore::connect("postgres://user:pass@localhost/db?sslmode=verify-full", false, None, 4),
+            Err(AuthError::Config { .. })
+        );
+        assert_eq!(
+            normalize_pg_sslmode("host=pg user=u dbname=d sslmode=verify-full"),
+            "host=pg user=u dbname=d sslmode=require"
+        );
     }
 }

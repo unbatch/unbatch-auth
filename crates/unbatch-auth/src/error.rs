@@ -86,6 +86,9 @@ pub enum AuthError {
     #[error("rate limit exceeded")]
     RateLimited { retry_after_secs: u64 },
 
+    #[error("password policy violation: {0}")]
+    PasswordPolicyViolation(String),
+
     #[cfg(feature = "kz")]
     #[error("kz eds verification failed ({code}): {reason}")]
     KzEdsRejected { code: KzRejectCode, reason: String },
@@ -173,6 +176,7 @@ impl fmt::Debug for AuthError {
             Self::RateLimited { retry_after_secs } => {
                 f.debug_struct("RateLimited").field("retry_after_secs", retry_after_secs).finish()
             }
+            Self::PasswordPolicyViolation(msg) => f.debug_tuple("PasswordPolicyViolation").field(msg).finish(),
             #[cfg(feature = "kz")]
             Self::KzEdsRejected { code, reason } => {
                 f.debug_struct("KzEdsRejected").field("code", code).field("reason", reason).finish()
@@ -201,6 +205,7 @@ pub enum PublicErrorCode {
     Forbidden,
     InvalidChallenge,
     RateLimited,
+    PasswordPolicyViolation,
     BadRequest,
     PayloadTooLarge,
     #[cfg(feature = "kz")]
@@ -219,6 +224,7 @@ impl PublicErrorCode {
             Self::Forbidden => "forbidden",
             Self::InvalidChallenge => "invalid_challenge",
             Self::RateLimited => "rate_limited",
+            Self::PasswordPolicyViolation => "password_policy_violation",
             Self::BadRequest => "bad_request",
             Self::PayloadTooLarge => "payload_too_large",
             #[cfg(feature = "kz")]
@@ -237,6 +243,7 @@ impl PublicErrorCode {
             Self::Forbidden => "urn:unbatch:auth:forbidden",
             Self::InvalidChallenge => "urn:unbatch:auth:invalid-challenge",
             Self::RateLimited => "urn:unbatch:auth:rate-limited",
+            Self::PasswordPolicyViolation => "urn:unbatch:auth:password-policy-violation",
             Self::BadRequest => "urn:unbatch:auth:bad-request",
             Self::PayloadTooLarge => "urn:unbatch:auth:payload-too-large",
             #[cfg(feature = "kz")]
@@ -355,6 +362,15 @@ impl AuthError {
                 detail: "Too many authentication attempts; please retry later".to_owned(),
                 code: Some(PublicErrorCode::RateLimited),
                 retry_after_secs: Some(*retry_after_secs),
+                challenge_token: None,
+            },
+            Self::PasswordPolicyViolation(msg) => ProblemDetails {
+                problem_type: PublicErrorCode::PasswordPolicyViolation.problem_type_urn().to_owned(),
+                title: "Password policy violation".to_owned(),
+                status: 422,
+                detail: msg.clone(),
+                code: Some(PublicErrorCode::PasswordPolicyViolation),
+                retry_after_secs: None,
                 challenge_token: None,
             },
             #[cfg(feature = "kz")]

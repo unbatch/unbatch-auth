@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use ldap3::adapters::{Adapter, EntriesOnly, PagedResults};
 use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
+use serde::{Deserialize, Serialize};
 
 use crate::error::AuthError;
 use crate::principal::SecretString;
@@ -20,6 +21,8 @@ const LDAP_PAGE_SIZE: i32 = 500;
 #[non_exhaustive]
 #[derive(Clone)]
 pub struct LdapConfig {
+    /// Logical provider name/slug used when registering multiple LDAP directories (default `"ldap"`).
+    pub name: String,
     /// Directory server URL (`ldaps://ad.corp.local:636` or `ldap://ad.corp.local:389` with `use_starttls = true`).
     pub url: String,
     /// Use StartTLS when connecting via `ldap://` (ignored for `ldaps://`).
@@ -64,11 +67,15 @@ pub struct LdapConfig {
     pub allowed_groups: BTreeSet<String>,
     /// Generic mapping from target `Principal.attributes` key -> LDAP attribute name.
     pub attribute_map: BTreeMap<String, String>,
+    /// Allow just-in-time provisioning of new `UserRecord` rows on first LDAP login (default `true`).
+    /// Set `false` to restrict login strictly to pre-provisioned accounts.
+    pub allow_jit_provisioning: bool,
 }
 
 impl fmt::Debug for LdapConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LdapConfig")
+            .field("name", &self.name)
             .field("url", &self.url)
             .field("use_starttls", &self.use_starttls)
             .field("allow_insecure_plaintext", &self.allow_insecure_plaintext)
@@ -95,6 +102,7 @@ impl LdapConfig {
         user_base_dn: impl Into<String>,
     ) -> Self {
         Self {
+            name: "ldap".into(),
             url: url.into(),
             use_starttls: false,
             allow_insecure_plaintext: false,
@@ -115,11 +123,29 @@ impl LdapConfig {
             check_ad_uac_disabled: true,
             allowed_groups: BTreeSet::new(),
             attribute_map: BTreeMap::new(),
+            allow_jit_provisioning: true,
         }
+    }
+
+    /// Sets the logical provider name/slug (used when configuring multiple LDAP directories).
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Configures whether first-time LDAP logins may auto-provision a new `UserRecord` (default `true`).
+    #[must_use]
+    pub fn with_allow_jit_provisioning(mut self, allow: bool) -> Self {
+        self.allow_jit_provisioning = allow;
+        self
     }
 
     /// Validates transport security and URL syntax before establishing a connection.
     pub fn validate(&self) -> Result<(), AuthError> {
+        if self.name.trim().is_empty() {
+            return Err(AuthError::config("LDAP provider name cannot be empty"));
+        }
         let trimmed = self.url.trim();
         let lower = trimmed.to_ascii_lowercase();
         let is_ldaps = lower.starts_with("ldaps://");
@@ -153,6 +179,15 @@ impl LdapConfig {
         }
         Ok(())
     }
+}
+
+/// Connectivity probe summary returned by [`LdapProvider::probe`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LdapProbeResult {
+    pub url: String,
+    pub user_base_dn: String,
+    pub latency_ms: u64,
 }
 
 /// Identity verified against an LDAP directory.
@@ -433,6 +468,55 @@ impl LdapProvider {
 
     pub fn config(&self) -> &LdapConfig {
         &self.config
+    }
+
+    /// Executes a live LDAP connectivity probe: connects (with LDAPS or StartTLS), binds with the
+    /// configured service account, and performs a lightweight base-scope search on `user_base_dn`.
+    pub async fn probe(&self) -> Result<LdapProbeResult, AuthError> {
+        let started = std::time::Instant::now();
+        let op_timeout = Duration::from_secs(self.config.op_timeout_secs.max(1));
+        let total_timeout = Duration::from_secs(
+            self.config
+                .connect_timeout_secs
+                .max(1)
+                .saturating_add(self.config.op_timeout_secs.max(1).saturating_mul(2)),
+        );
+        tokio::time::timeout(total_timeout, self.probe_inner(op_timeout))
+            .await
+            .map_err(|_| AuthError::provider_unavailable("LDAP connectivity probe timed out"))??;
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(LdapProbeResult { url: self.config.url.clone(), user_base_dn: self.config.user_base_dn.clone(), latency_ms })
+    }
+
+    async fn probe_inner(&self, op_timeout: Duration) -> Result<(), AuthError> {
+        let mut settings = LdapConnSettings::new()
+            .set_conn_timeout(Duration::from_secs(self.config.connect_timeout_secs.max(1)))
+            .set_starttls(self.config.use_starttls);
+        if let Some(tls) = &self.tls_config {
+            settings = settings.set_config(Arc::clone(tls));
+        }
+        let (conn, mut ldap) = LdapConnAsync::with_settings(settings, &self.config.url)
+            .await
+            .map_err(|e| AuthError::provider_unavailable_with_source(format!("LDAP connect failed: {e}"), e))?;
+        ldap3::drive!(conn);
+
+        ldap.with_timeout(op_timeout)
+            .simple_bind(&self.config.bind_dn, self.config.bind_password.expose())
+            .await
+            .map_err(|e| AuthError::provider_unavailable_with_source(format!("LDAP service bind error: {e}"), e))?
+            .success()
+            .map_err(|e| AuthError::provider_unavailable_with_source(format!("LDAP service bind rejected: {e}"), e))?;
+
+        let (_entries, _res) = ldap
+            .with_timeout(op_timeout)
+            .search(&self.config.user_base_dn, Scope::Base, "(objectClass=*)", vec!["dn"])
+            .await
+            .map_err(|e| AuthError::provider_unavailable_with_source(format!("LDAP base DN search failed: {e}"), e))?
+            .success()
+            .map_err(|e| AuthError::provider_unavailable_with_source(format!("LDAP base DN search error: {e}"), e))?;
+
+        let _ = ldap.with_timeout(op_timeout).unbind().await;
+        Ok(())
     }
 
     /// Authenticates `username` + `password` against the configured LDAP/AD directory.

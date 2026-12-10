@@ -1,7 +1,9 @@
 use std::fmt;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::{
+    STANDARD as BASE64_STD, STANDARD_NO_PAD as BASE64_STD_NO_PAD, URL_SAFE as BASE64_URL, URL_SAFE_NO_PAD,
+};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
@@ -48,6 +50,35 @@ impl MasterKey {
         let mut bytes = Zeroizing::new(
             hex::decode(trimmed)
                 .map_err(|e| AuthError::config_with_source("master key must be valid hex (64 chars / 32 bytes)", e))?,
+        );
+        if bytes.len() != 32 {
+            return Err(AuthError::config("master key must be exactly 32 bytes"));
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&bytes);
+        bytes.zeroize();
+        Self::try_from_bytes(arr)
+    }
+
+    /// Parses a 32-byte master key encoded as either 64 hex characters or standard/URL-safe base64
+    /// (with or without `=` padding), rejecting empty or all-zero keys.
+    pub fn parse(raw: &str) -> Result<Self, AuthError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(AuthError::config("master key cannot be empty (expected 64 hex chars or base64 of 32 bytes)"));
+        }
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Self::from_hex(trimmed);
+        }
+        let mut bytes = Zeroizing::new(
+            BASE64_STD
+                .decode(trimmed)
+                .or_else(|_| BASE64_STD_NO_PAD.decode(trimmed))
+                .or_else(|_| BASE64_URL.decode(trimmed))
+                .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
+                .map_err(|_| {
+                    AuthError::config("master key must be 64 hex chars or base64/base64url encoding of 32 bytes")
+                })?,
         );
         if bytes.len() != 32 {
             return Err(AuthError::config("master key must be exactly 32 bytes"));
@@ -231,6 +262,17 @@ mod tests {
         assert!(MasterKey::try_from([0u8; 32]).is_err());
         assert!(MasterKey::try_from([7u8; 32]).is_ok());
         assert!(MasterKey::from_hex(&"00".repeat(32)).is_err());
+
+        // MasterKey::parse accepts 64-char hex, standard base64, and base64url, rejecting bad/zero keys.
+        let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let parsed_hex = MasterKey::parse(hex64).unwrap();
+        let b64_std = BASE64_STD.encode(parsed_hex.0);
+        let b64_url = URL_SAFE_NO_PAD.encode(parsed_hex.0);
+        assert_eq!(MasterKey::parse(&b64_std).unwrap().0, parsed_hex.0);
+        assert_eq!(MasterKey::parse(&b64_url).unwrap().0, parsed_hex.0);
+        assert!(MasterKey::parse("").is_err());
+        assert!(MasterKey::parse(&BASE64_STD.encode([0u8; 32])).is_err());
+        assert!(MasterKey::parse("short-key").is_err());
     }
 
     #[test]
