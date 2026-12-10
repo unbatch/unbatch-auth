@@ -147,6 +147,7 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo check --locked -p unbatch-auth --example axum_server --all-features
 cargo run --locked -p unbatch-auth --example app_integration --all-features
 cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+cargo check --manifest-path fuzz/Cargo.toml --bins
 cargo deny check
 cargo package --locked -p unbatch-auth
 ```

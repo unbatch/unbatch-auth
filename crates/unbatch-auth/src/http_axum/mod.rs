@@ -99,7 +99,7 @@ pub struct AuthHttpConfig {
     pub oidc_state_cookie_name: String,
     /// Optional safe relative redirect path when an OIDC login requires local TOTP MFA
     /// (e.g., `"/mfa"`). When configured, the callback sets a short-lived `HttpOnly` cookie
-    /// (`oidc_mfa_cookie_name`) and redirects with `303 See Other` instead of returning JSON `401`.
+    /// (`oidc_mfa_cookie_name`) and redirects with `303 See Other` instead of returning JSON `202`.
     pub oidc_mfa_redirect_path: Option<String>,
     /// Cookie name used to carry the pending MFA challenge token across an OIDC browser redirect
     /// (default `"unbatch_mfa_challenge"`).

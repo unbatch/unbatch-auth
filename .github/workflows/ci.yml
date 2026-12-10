@@ -54,6 +54,7 @@ jobs:
       - run: cargo clippy --locked -p unbatch-auth --no-default-features --features "local,cef,axum" --all-targets -- -D warnings
       - run: cargo clippy --locked -p unbatch-auth --all-targets -- -D warnings
       - run: cargo check --locked -p unbatch-auth --example axum_server --all-features
+      - run: cargo check --manifest-path fuzz/Cargo.toml --bins
       - name: Verify standalone publishable crate build and package contents
         run: |
           files=$(cargo package --list --locked -p unbatch-auth)

@@ -14,7 +14,13 @@ fuzz_target!(|data: &[u8]| {
         let _ = inspect_cms_signed_data(&canonical);
     }
 
-    if let Ok((_canonical, parsed)) = canonicalize_and_parse_cms_signed_data(data) {
+    if let Ok((canonical, parsed)) = canonicalize_and_parse_cms_signed_data(data) {
+        // Cross-parser invariant: the lightweight worker inspector must agree with the full
+        // CMS SignedData parser on detached mode and SignerInfo count (zero backend differential).
+        let insp = inspect_cms_signed_data(&canonical).expect("canonical SignedData must pass lightweight inspection");
+        assert_eq!(insp.is_detached, parsed.encapsulated_content.is_none());
+        assert_eq!(insp.signer_info_count, parsed.signer_infos.len());
+
         if let Some(cert) = select_signer_cert(&parsed.certificates, &parsed.signer_infos) {
             assert!(!cert.is_ca, "select_signer_cert must never return a CA certificate");
             assert_eq!(parsed.signer_infos.len(), 1, "select_signer_cert must require exactly one SignerInfo");

@@ -26,7 +26,7 @@ Authenticated endpoints accept a 256-bit opaque session token from either:
 |---|---|:---:|---|:---:|---|---|---|
 | Session cookie | `unbatch_sid` (`SessionConfig::cookie_name`) | `true` | `Lax` (configurable `Strict`) | `true` (`cookie_secure`) | `/` (`cookie_path`) | `absolute_timeout_secs` (0 on clear) | Opaque 256-bit session token (`SHA-256` stored server-side) |
 | Double-submit CSRF cookie (optional helper `build_csrf_cookie_header`) | `unbatch_csrf` (`AuthHttpConfig::csrf_cookie_name`) | `false` | Matches session | Matches session | Matches session | `absolute_timeout_secs` | JS-readable token matched against `X-CSRF-Token` |
-| OIDC Login CSRF state cookie | `unbatch_oidc_state` (`AuthHttpConfig::oidc_state_cookie_name`) | `true` | `Lax` | Matches session | Mount prefix (e.g. `/auth`) | Provider `challenge_ttl_secs` | Stores `SHA-256("{provider}:{state}")` to bind browser to OIDC flow |
+| OIDC Login CSRF state cookie | `unbatch_oidc_state` (`AuthHttpConfig::oidc_state_cookie_name`) | `true` | `Lax` | Matches session | Mount prefix (or `/` at root; host-only, no `Domain`) | Provider `challenge_ttl_secs` | Stores `SHA-256("{provider}:{state}")` to bind browser to OIDC flow |
 | OIDC MFA redirect cookie | `unbatch_mfa_challenge` (`AuthHttpConfig::oidc_mfa_cookie_name`) | `true` | `Lax` | Matches session | Matches session | `300` | Set only when `oidc_mfa_redirect_path` is configured and OIDC triggers local TOTP MFA |
 
 ### CSRF Protection (`verify_csrf` / `csrf_middleware`)
@@ -246,7 +246,27 @@ Polled by the eGov Mobile app after scanning the QR code. Uses the polling rate 
 ```
 
 #### `GET /auth/kz/egov-qr/{id}/data`
-Called by eGov Mobile to fetch the `documentsToSign` (`signMethod: "CMS_WITH_DATA"`, `version: 1`) challenge payload. Uses the polling rate limiter.
+Called by eGov Mobile to fetch the challenge payload. Uses the polling rate limiter.
+- **Response `200 OK`**:
+```json
+{
+  "signMethod": "CMS_WITH_DATA",
+  "version": 1,
+  "documentsToSign": [
+    {
+      "id": 1,
+      "nameRu": "Вход в my-app",
+      "nameKz": "my-app жүйесіне кіру",
+      "nameEn": "Sign in to my-app",
+      "meta": [
+        { "name": "Origin", "value": "https://app.example.kz" },
+        { "name": "Challenge", "value": "550e8400-e29b-41d4-a716-446655440000" }
+      ],
+      "document": { "file": { "mime": "@file/json", "data": "eyJ2IjoxLC4uLn0=" } }
+    }
+  ]
+}
+```
 
 #### `PUT /auth/kz/egov-qr/{id}/data`
 Called by eGov Mobile with the signed CMS (`3 MiB` body limit, no browser CSRF check). Atomically transitions `pending -> verifying:<claim> -> verified | rejected` (restoring `pending` on transient `503` verifier errors).

@@ -85,10 +85,14 @@ let http_cfg = AuthHttpConfig::new()
     .with_default_post_login_redirect("/dashboard");
 
 let state = AuthHttpState::new(service, http_cfg);
-let app: Router = mount_auth_routes(Router::new(), "/auth")
-    // Protect host state-changing API routes with the same CSRF policy:
-    .layer(axum::middleware::from_fn_with_state(state.clone(), csrf_middleware::<AuthHttpState>))
-    .with_state(state);
+// Apply `csrf_middleware` ONLY to host application API routes — NOT around `mount_auth_routes`,
+// because `/auth/*` enforces its own per-route CSRF rules and intentionally exempts non-browser
+// callbacks such as `PUT /auth/kz/egov-qr/{id}/data`.
+let host_api = Router::new()
+    // .route("/api/orders", axum::routing::post(create_order))
+    .layer(axum::middleware::from_fn_with_state(state.clone(), csrf_middleware::<AuthHttpState>));
+
+let app: Router = mount_auth_routes(host_api, "/auth").with_state(state);
 ```
 
 See [`crates/unbatch-auth/examples/axum_server.rs`](../crates/unbatch-auth/examples/axum_server.rs)

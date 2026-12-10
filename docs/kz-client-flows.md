@@ -31,13 +31,19 @@ expose the same local WebSocket protocol on `wss://127.0.0.1:13579`.
 ```ts
 export interface Principal {
   user_id: string;
+  subject: string;
   username: string;
   display_name?: string;
+  email?: string;
   groups: string[];
   roles: string[];
   attributes: Record<string, string>;
   auth_method: string;
   amr: string[];
+  amr_verified_at: Record<string, number>;
+  session_id: string;
+  authenticated_at: number;
+  expires_at: number;
 }
 
 interface ChallengeResponse {
@@ -123,8 +129,11 @@ export function signCmsWithNcaLayer(
       }
 
       const status = msg.status;
-      const body = msg.body as { result?: string[] } | undefined;
-      const cms = body?.result?.[0];
+      // NCALayer `kz.gov.pki.knca.basics` returns `body.result` as a single Base64 string
+      // for single-document `data` (and `string[]` for multi-document / some wrappers).
+      // Checking `Array.isArray` avoids indexing char 0 (`"M"`) of a plain string!
+      const rawResult = (msg.body as { result?: string | string[] } | undefined)?.result;
+      const cms = Array.isArray(rawResult) ? rawResult[0] : rawResult;
       if (status === true && typeof cms === "string" && cms.length > 0) {
         finish(() => resolve(cms));
         return;
@@ -218,15 +227,15 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
       reject(new DOMException("Aborted", "AbortError"));
       return;
     }
-    const id = window.setTimeout(resolve, ms);
-    signal.addEventListener(
-      "abort",
-      () => {
-        window.clearTimeout(id);
-        reject(new DOMException("Aborted", "AbortError"));
-      },
-      { once: true },
-    );
+    const onAbort = () => {
+      window.clearTimeout(id);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const id = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -235,10 +244,11 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
  */
 export async function loginWithEgovQr(
   onQrReady: (qrUri: string, expiresAtUnix: number) => void,
-  opts: { authBase?: string; pollIntervalMs?: number; signal?: AbortSignal } = {},
+  opts: { authBase?: string; pollIntervalMs?: number; maxWaitMs?: number; signal?: AbortSignal } = {},
 ): Promise<Principal> {
   const authBase = opts.authBase ?? "/auth";
   const pollIntervalMs = opts.pollIntervalMs ?? 2_000;
+  const maxWaitMs = opts.maxWaitMs ?? 180_000;
   const controller = new AbortController();
 
   if (opts.signal) {
@@ -259,8 +269,15 @@ export async function loginWithEgovQr(
   const session: EgovQrInitResponse = await initResp.json();
   onQrReady(session.qr_uri, session.expires_at);
 
-  // 2. Poll status until verified, rejected, expired, or aborted
-  const deadlineMs = session.expires_at * 1000;
+  // 2. Poll status until verified, rejected, server-side expiry (401), local cap, or abort.
+  // Use a local wall-clock cap (not raw `session.expires_at * 1000` alone) so client clock skew
+  // ahead of the server cannot abort polling before the first request.
+  const startedAt = Date.now();
+  const serverRemainingMs = session.expires_at * 1000 - startedAt;
+  const effectiveWaitMs =
+    serverRemainingMs > 0 ? Math.min(serverRemainingMs + 5_000, maxWaitMs) : maxWaitMs;
+  const deadlineMs = startedAt + effectiveWaitMs;
+
   while (Date.now() < deadlineMs) {
     await sleep(pollIntervalMs, controller.signal);
 
@@ -274,6 +291,12 @@ export async function loginWithEgovQr(
     );
     if (statusResp.status === 401) {
       throw new Error("eGov QR session expired");
+    }
+    if (statusResp.status === 429) {
+      const retryAfterSec = Number(statusResp.headers.get("Retry-After") ?? "2");
+      const backoffMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec * 1000 : pollIntervalMs;
+      await sleep(Math.min(backoffMs, Math.max(0, deadlineMs - Date.now())), controller.signal);
+      continue;
     }
     if (!statusResp.ok) {
       throw new Error(`Status polling failed (HTTP ${statusResp.status})`);
