@@ -2249,7 +2249,7 @@ dependencies = [
  "deadpool-postgres",
  "hex",
  "hkdf",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "http-body-util",
  "jsonwebtoken",
  "ldap3",
