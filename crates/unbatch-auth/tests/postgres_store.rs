@@ -213,10 +213,17 @@ async fn live_postgres_store_roundtrip_and_atomic_challenge_consume() {
     store.set_user_disabled(&uid, false).await.unwrap();
 
     // Live LISTEN/NOTIFY cache invalidation (using SQL keyword channel name `"order"` to verify quoting)
-    // including `s:<session_id>`, `t:<token_hash>`, and `u:<user_id>`.
+    // including `s:<session_id>`, `t:<token_hash>`, `u:<user_id>`, AND live `pg_terminate_backend`
+    // disconnect `cache.clear()` + automatic reconnect recovery.
     let cache = std::sync::Arc::new(unbatch_auth::SessionCache::new(32, std::time::Duration::from_secs(60)));
+    let listen_app = format!("unbatch_listen_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+    let listen_url = if url.contains('?') {
+        format!("{url}&application_name={listen_app}")
+    } else {
+        format!("{url}?application_name={listen_app}")
+    };
     let listener = unbatch_auth::postgres::spawn_pg_cache_invalidation_listener(
-        &url,
+        &listen_url,
         false,
         None,
         "order",
@@ -258,6 +265,74 @@ async fn live_postgres_store_roundtrip_and_atomic_challenge_consume() {
     })
     .await
     .expect("LISTEN/NOTIFY must evict all user sessions");
+
+    // Kill the live LISTEN backend via `pg_terminate_backend` and verify:
+    // (1) `cache.clear()` fires immediately on disconnect so no stale revoked session lingers;
+    // (2) the listener reconnects automatically and resumes delivering notifications.
+    let (cs4, cp4) = mk_cached(&uid, "live-sid-4", "live-hash-4");
+    cache.insert(cs4, cp4);
+    assert!(cache.get("live-hash-4").is_some());
+
+    let (admin_client, admin_conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+    let admin_driver = tokio::spawn(async move {
+        let _ = admin_conn.await;
+    });
+    let terminated: i64 = admin_client
+        .query_one(
+            "SELECT COUNT(*) FROM (
+                SELECT pg_terminate_backend(pid)
+                FROM pg_stat_activity
+                WHERE application_name = $1 AND pid <> pg_backend_pid()
+             ) t",
+            &[&listen_app],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(terminated >= 1, "expected to terminate live LISTEN backend");
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !cache.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("cache.clear() must fire immediately when PG LISTEN backend disconnects");
+
+    // Wait for listener backend to reconnect and re-subscribe to `"order"`.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let active: i64 = admin_client
+                .query_one(
+                    "SELECT COUNT(*) FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()",
+                    &[&listen_app],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if active >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("LISTEN subscriber must reconnect after pg_terminate_backend");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let (cs5, cp5) = mk_cached(&uid, "live-sid-5", "live-hash-5");
+    cache.insert(cs5, cp5);
+    assert!(cache.get("live-hash-5").is_some());
+    store.notify_invalidate_session("order", "live-sid-5").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while cache.get("live-hash-5").is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("reconnected LISTEN subscriber must resume evicting sessions");
+
+    admin_driver.abort();
     listener.abort();
 
     // API token single-transition revocation (second revoke returns Ok(None)).

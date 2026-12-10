@@ -212,6 +212,7 @@ impl Drop for AbortOnDrop {
     }
 }
 
+const PG_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PG_LISTEN_TIMEOUT: Duration = Duration::from_secs(10);
 const PG_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const PG_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -240,6 +241,9 @@ pub fn spawn_pg_cache_invalidation_listener(
     let normalized = normalize_pg_sslmode(database_url);
     let mut pg_cfg: PgConfig =
         normalized.parse().map_err(|e| AuthError::config_with_source("invalid PostgreSQL connection URL", e))?;
+    if pg_cfg.get_application_name().is_none() {
+        pg_cfg.application_name("unbatch-auth-listen");
+    }
     if pg_cfg.get_connect_timeout().is_none() {
         pg_cfg.connect_timeout(Duration::from_secs(10));
     }
@@ -267,8 +271,8 @@ pub fn spawn_pg_cache_invalidation_listener(
         loop {
             let connected = if let Some(rustls_cfg) = &tls_cfg {
                 let tls = MakeRustlsConnect::new(rustls_cfg.clone());
-                match pg_cfg.connect(tls).await {
-                    Ok((client, mut conn)) => {
+                match tokio::time::timeout(PG_CONNECT_TIMEOUT, pg_cfg.connect(tls)).await {
+                    Ok(Ok((client, mut conn))) => {
                         let c = Arc::clone(&cache);
                         let ch = channel_owned.clone();
                         let driver = AbortOnDrop(tokio::spawn(async move {
@@ -289,7 +293,7 @@ pub fn spawn_pg_cache_invalidation_listener(
                         }));
                         Some((client, driver))
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         tracing::warn!(
                             channel = %channel_owned,
                             error = %err,
@@ -297,10 +301,17 @@ pub fn spawn_pg_cache_invalidation_listener(
                         );
                         None
                     }
+                    Err(_) => {
+                        tracing::warn!(
+                            channel = %channel_owned,
+                            "PostgreSQL LISTEN TLS connect/handshake timed out; retrying"
+                        );
+                        None
+                    }
                 }
             } else {
-                match pg_cfg.connect(NoTls).await {
-                    Ok((client, mut conn)) => {
+                match tokio::time::timeout(PG_CONNECT_TIMEOUT, pg_cfg.connect(NoTls)).await {
+                    Ok(Ok((client, mut conn))) => {
                         let c = Arc::clone(&cache);
                         let ch = channel_owned.clone();
                         let driver = AbortOnDrop(tokio::spawn(async move {
@@ -321,11 +332,18 @@ pub fn spawn_pg_cache_invalidation_listener(
                         }));
                         Some((client, driver))
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         tracing::warn!(
                             channel = %channel_owned,
                             error = %err,
                             "PostgreSQL LISTEN connect failed; retrying"
+                        );
+                        None
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            channel = %channel_owned,
+                            "PostgreSQL LISTEN connect/handshake timed out; retrying"
                         );
                         None
                     }

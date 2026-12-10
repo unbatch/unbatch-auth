@@ -2197,24 +2197,8 @@ impl AuthService {
             }
             #[cfg(not(feature = "local"))]
             {
-                let _ = (stored_hash, password);
-                let Some(code) = code_trimmed else {
-                    self.emit_audit(
-                        AuditEvent::new(AuditEventType::AuthMfaFail, AuditOutcome::Failure)
-                            .with_actor(Some(user.id), Some(user.username))
-                            .with_method(principal.auth_method)
-                            .with_session_id(principal.session_id.clone())
-                            .with_ip(ctx.ip_addr.clone())
-                            .with_reason("missing_mfa_code_for_mfa_disable"),
-                    )
-                    .await?;
-                    return Err(AuthError::Forbidden("TOTP or recovery code is required to disable MFA".into()));
-                };
-                if !verify_code(code)? {
-                    return self
-                        .record_mfa_disable_failure(&user, principal, "invalid_totp_code_for_mfa_disable", now, ctx)
-                        .await;
-                }
+                let _ = (stored_hash, password, code_trimmed);
+                return Err(AuthError::config("local feature is required to verify password for MFA disable"));
             }
         } else if is_ldap_account {
             #[cfg(feature = "ldap")]
@@ -3820,5 +3804,34 @@ mod tests {
         assert_eq!(normalize_mount_prefix("/auth/"), "/auth");
         assert_eq!(normalize_mount_prefix("//auth"), "/auth");
         assert_eq!(normalize_mount_prefix(" //auth/// "), "/auth");
+    }
+}
+
+#[cfg(all(test, feature = "totp", not(feature = "local")))]
+mod totp_without_local_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn disable_totp_fails_closed_for_password_account_without_local_feature() {
+        let (svc, store, _audit) = AuthService::in_memory(AuthConfig::default());
+        let mk = MasterKey::generate();
+        let svc = svc.with_master_key(mk);
+        let now = crypto::now_unix_secs();
+        let mut user = UserRecord::new("u-pw-nolocal", "alice", now);
+        user.password_hash = Some("$argon2id$v=19$m=19456,t=2,p=1$fake$hash".into());
+        store.create_user(user.clone()).await.unwrap();
+
+        let enroll = svc.begin_totp_enrollment(&user.id).await.unwrap();
+        let raw = providers::totp::base32_decode(enroll.secret_base32.expose()).unwrap();
+        let prev = providers::totp::totp_at_time(&raw, now - 30).unwrap();
+        let ctx = RequestContext::new(Some("127.0.0.1".into()), None);
+        svc.confirm_totp_enrollment(&user.id, &prev, &ctx).await.unwrap();
+
+        let principal =
+            Principal::new(&user.id, &user.id, &user.username, AuthMethod::Local, vec![], "sid-1", now, now + 600);
+        let live = providers::totp::totp_at_time(&raw, crypto::now_unix_secs()).unwrap();
+        let err = svc.disable_totp(&principal, None, Some(&live), &ctx).await.unwrap_err();
+        assert!(matches!(err, AuthError::Config { .. }));
+        assert!(store.find_by_id(&user.id).await.unwrap().unwrap().totp_enabled);
     }
 }
