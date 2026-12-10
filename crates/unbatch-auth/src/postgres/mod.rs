@@ -190,6 +190,15 @@ impl PgAuthStore {
         Ok(())
     }
 
+    /// Broadcasts a single session-ID cache invalidation (`s:<session_id>`) via `pg_notify`
+    /// so sibling HA replicas listening on `channel` evict the session entry immediately.
+    pub async fn notify_invalidate_session(&self, channel: &str, session_id: &str) -> Result<(), AuthError> {
+        let client = self.client().await?;
+        let payload = format!("s:{session_id}");
+        client.execute("SELECT pg_notify($1, $2)", &[&channel, &payload]).await.map_err(map_pg_err)?;
+        Ok(())
+    }
+
     async fn client(&self) -> Result<deadpool_postgres::Object, AuthError> {
         self.pool.get().await.map_err(|e| AuthError::storage_with_source("pg pool error", e))
     }
@@ -203,9 +212,15 @@ impl Drop for AbortOnDrop {
     }
 }
 
+const PG_LISTEN_TIMEOUT: Duration = Duration::from_secs(10);
+const PG_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const PG_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Spawns a resilient background PostgreSQL `LISTEN` subscriber that automatically reconnects
-/// with exponential backoff and evicts entries from `cache` on every `u:<user_id>` or
-/// `t:<token_hash>` notification delivered to `channel`.
+/// with exponential backoff, enforces TCP keepalives + periodic `SELECT 1` heartbeats, clears
+/// `cache` across disconnect/reconnect boundaries so revoked sessions never linger across DB
+/// blips, and evicts entries from `cache` on every `u:<user_id>`, `t:<token_hash>`, or
+/// `s:<session_id>` notification delivered to `channel`.
 ///
 /// Aborting the returned [`JoinHandle`] terminates the inner connection driver task immediately.
 ///
@@ -228,6 +243,8 @@ pub fn spawn_pg_cache_invalidation_listener(
     if pg_cfg.get_connect_timeout().is_none() {
         pg_cfg.connect_timeout(Duration::from_secs(10));
     }
+    pg_cfg.keepalives(true);
+    pg_cfg.keepalives_idle(Duration::from_secs(30));
     let tls_cfg = if use_tls {
         if pg_cfg.get_ssl_mode() == SslMode::Disable {
             return Err(AuthError::config(
@@ -243,7 +260,8 @@ pub fn spawn_pg_cache_invalidation_listener(
         None
     };
 
-    let listen_sql = format!("LISTEN {channel}");
+    let channel_owned = channel.to_owned();
+    let listen_sql = format!(r#"LISTEN "{channel}""#);
     Ok(tokio::spawn(async move {
         let mut backoff = Duration::from_millis(250);
         loop {
@@ -252,43 +270,128 @@ pub fn spawn_pg_cache_invalidation_listener(
                 match pg_cfg.connect(tls).await {
                     Ok((client, mut conn)) => {
                         let c = Arc::clone(&cache);
+                        let ch = channel_owned.clone();
                         let driver = AbortOnDrop(tokio::spawn(async move {
                             while let Some(msg) = std::future::poll_fn(|cx| conn.poll_message(cx)).await {
                                 match msg {
                                     Ok(AsyncMessage::Notification(n)) => apply_cache_invalidation(&c, n.payload()),
                                     Ok(_) => {}
-                                    Err(_) => break,
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            channel = %ch,
+                                            error = %err,
+                                            "PostgreSQL LISTEN TLS connection stream error"
+                                        );
+                                        break;
+                                    }
                                 }
                             }
                         }));
                         Some((client, driver))
                     }
-                    Err(_) => None,
+                    Err(err) => {
+                        tracing::warn!(
+                            channel = %channel_owned,
+                            error = %err,
+                            "PostgreSQL LISTEN TLS connect failed; retrying"
+                        );
+                        None
+                    }
                 }
             } else {
                 match pg_cfg.connect(NoTls).await {
                     Ok((client, mut conn)) => {
                         let c = Arc::clone(&cache);
+                        let ch = channel_owned.clone();
                         let driver = AbortOnDrop(tokio::spawn(async move {
                             while let Some(msg) = std::future::poll_fn(|cx| conn.poll_message(cx)).await {
                                 match msg {
                                     Ok(AsyncMessage::Notification(n)) => apply_cache_invalidation(&c, n.payload()),
                                     Ok(_) => {}
-                                    Err(_) => break,
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            channel = %ch,
+                                            error = %err,
+                                            "PostgreSQL LISTEN connection stream error"
+                                        );
+                                        break;
+                                    }
                                 }
                             }
                         }));
                         Some((client, driver))
                     }
-                    Err(_) => None,
+                    Err(err) => {
+                        tracing::warn!(
+                            channel = %channel_owned,
+                            error = %err,
+                            "PostgreSQL LISTEN connect failed; retrying"
+                        );
+                        None
+                    }
                 }
             };
 
-            if let Some((client, mut driver)) = connected
-                && client.batch_execute(&listen_sql).await.is_ok()
-            {
-                backoff = Duration::from_millis(250);
-                let _ = (&mut driver.0).await;
+            if let Some((client, mut driver)) = connected {
+                match tokio::time::timeout(PG_LISTEN_TIMEOUT, client.batch_execute(&listen_sql)).await {
+                    Ok(Ok(())) => {
+                        // Clear cache once LISTEN is active so no invalidations missed during
+                        // initial connect or reconnect downtime can leave stale entries behind.
+                        cache.clear();
+                        backoff = Duration::from_millis(250);
+                        loop {
+                            match tokio::time::timeout(PG_HEARTBEAT_INTERVAL, &mut driver.0).await {
+                                Ok(_) => {
+                                    tracing::warn!(
+                                        channel = %channel_owned,
+                                        "PostgreSQL LISTEN connection closed; clearing cache and reconnecting"
+                                    );
+                                    break;
+                                }
+                                Err(_) => {
+                                    match tokio::time::timeout(PG_HEARTBEAT_TIMEOUT, client.simple_query("SELECT 1"))
+                                        .await
+                                    {
+                                        Ok(Ok(_)) => {}
+                                        Ok(Err(err)) => {
+                                            tracing::warn!(
+                                                channel = %channel_owned,
+                                                error = %err,
+                                                "PostgreSQL LISTEN heartbeat failed; clearing cache and reconnecting"
+                                            );
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            tracing::warn!(
+                                                channel = %channel_owned,
+                                                "PostgreSQL LISTEN heartbeat timed out; clearing cache and reconnecting"
+                                            );
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        cache.clear();
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            channel = %channel_owned,
+                            error = %err,
+                            "PostgreSQL LISTEN command failed; clearing cache and reconnecting"
+                        );
+                        cache.clear();
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            channel = %channel_owned,
+                            "PostgreSQL LISTEN command timed out; clearing cache and reconnecting"
+                        );
+                        cache.clear();
+                    }
+                }
+            } else {
+                cache.clear();
             }
             tokio::time::sleep(backoff).await;
             backoff = backoff.saturating_mul(2).min(Duration::from_secs(5));
@@ -305,6 +408,10 @@ fn apply_cache_invalidation(cache: &SessionCache, payload: &str) {
         && !token_hash.is_empty()
     {
         cache.invalidate_token(token_hash);
+    } else if let Some(session_id) = payload.strip_prefix("s:")
+        && !session_id.is_empty()
+    {
+        cache.invalidate_session_id(session_id);
     }
 }
 
@@ -660,11 +767,10 @@ impl UserStore for PgAuthStore {
             .query_one(
                 "SELECT EXISTS(
                     SELECT 1 FROM auth_users
-                    WHERE disabled = FALSE
-                      AND EXISTS (
-                          SELECT 1 FROM jsonb_array_elements_text(roles_json) AS r
-                          WHERE LOWER(r) = LOWER($1)
-                      )
+                    WHERE EXISTS (
+                        SELECT 1 FROM jsonb_array_elements_text(roles_json) AS r
+                        WHERE LOWER(r) = LOWER($1)
+                    )
                  )",
                 &[&role],
             )
@@ -1272,8 +1378,8 @@ impl ApiTokenStore for PgAuthStore {
             Some(uid) => client
                 .query_opt(
                     "UPDATE auth_api_tokens
-                         SET revoked_at = COALESCE(revoked_at, $3)
-                         WHERE id = $1 AND user_id = $2
+                         SET revoked_at = $3
+                         WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
                          RETURNING id, user_id, name, token_prefix, token_hash, scopes_json,
                                    last_used_at, expires_at, revoked_at, created_at",
                     &[&token_id, &uid, &revoked_at],
@@ -1283,8 +1389,8 @@ impl ApiTokenStore for PgAuthStore {
             None => client
                 .query_opt(
                     "UPDATE auth_api_tokens
-                         SET revoked_at = COALESCE(revoked_at, $2)
-                         WHERE id = $1
+                         SET revoked_at = $2
+                         WHERE id = $1 AND revoked_at IS NULL
                          RETURNING id, user_id, name, token_prefix, token_hash, scopes_json,
                                    last_used_at, expires_at, revoked_at, created_at",
                     &[&token_id, &revoked_at],
@@ -1377,5 +1483,34 @@ mod tests {
             normalize_pg_sslmode("host=pg user=u dbname=d sslmode=verify-full"),
             "host=pg user=u dbname=d sslmode=require"
         );
+    }
+
+    #[test]
+    fn apply_cache_invalidation_handles_user_token_and_session_prefixes() {
+        use crate::principal::{Amr, AuthMethod};
+
+        let cache = SessionCache::new(16, Duration::from_secs(60));
+        let now = now_unix_secs();
+        let mk = |uid: &str, sid: &str, hash: &str| {
+            let p = Principal::new(uid, uid, uid, AuthMethod::Local, vec![Amr::Pwd], sid, now, now + 600);
+            let s = SessionRecord::new(sid, hash, uid, p.clone(), now, now + 600, now + 3600);
+            (s, p)
+        };
+        let (s1, p1) = mk("u1", "sid-1", "hash-1");
+        let (s2, p2) = mk("u1", "sid-2", "hash-2");
+        let (s3, p3) = mk("u2", "sid-3", "hash-3");
+        cache.insert(s1, p1);
+        cache.insert(s2, p2);
+        cache.insert(s3, p3);
+
+        apply_cache_invalidation(&cache, "s:sid-1");
+        assert!(cache.get("hash-1").is_none());
+        assert!(cache.get("hash-2").is_some());
+
+        apply_cache_invalidation(&cache, "t:hash-2");
+        assert!(cache.get("hash-2").is_none());
+
+        apply_cache_invalidation(&cache, "u:u2");
+        assert!(cache.is_empty());
     }
 }

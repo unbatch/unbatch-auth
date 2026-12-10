@@ -303,24 +303,8 @@ async fn totp_http_setup_confirm_disable_and_admin_reset_lifecycle() {
         .unwrap();
     assert_eq!(reenroll_resp.status(), StatusCode::FORBIDDEN);
 
-    // POST /auth/mfa/disable rejects wrong password -> 401.
-    let bad_disable = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/auth/mfa/disable")
-                .header(CONTENT_TYPE, "application/json")
-                .header(COOKIE, format!("unbatch_sid={}", s1.token.expose()))
-                .body(Body::from(r#"{"password":"WrongPassword!2026"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(bad_disable.status(), StatusCode::UNAUTHORIZED);
-
-    // POST /auth/mfa/disable succeeds with valid password -> 204 No Content.
-    let ok_disable = app
+    // POST /auth/mfa/disable missing code returns 403 WITHOUT incrementing failed_attempts!
+    let missing_code = app
         .clone()
         .oneshot(
             Request::builder()
@@ -333,11 +317,63 @@ async fn totp_http_setup_confirm_disable_and_admin_reset_lifecycle() {
         )
         .await
         .unwrap();
+    assert_eq!(missing_code.status(), StatusCode::FORBIDDEN);
+    assert_eq!(store.find_by_id(&alice.id).await.unwrap().unwrap().failed_attempts, 0);
+
+    // POST /auth/mfa/disable rejects wrong password even with valid code -> 401 and increments failed_attempts.
+    let live_code = totp_at_time(&raw_secret, now_unix_secs()).unwrap();
+    let bad_disable = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/auth/mfa/disable")
+                .header(CONTENT_TYPE, "application/json")
+                .header(COOKIE, format!("unbatch_sid={}", s1.token.expose()))
+                .body(Body::from(format!(r#"{{"password":"WrongPassword!2026","code":"{live_code}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_disable.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(store.find_by_id(&alice.id).await.unwrap().unwrap().failed_attempts, 1);
+
+    // POST /auth/mfa/disable rejects valid password + wrong code -> 401.
+    let bad_code = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/auth/mfa/disable")
+                .header(CONTENT_TYPE, "application/json")
+                .header(COOKIE, format!("unbatch_sid={}", s1.token.expose()))
+                .body(Body::from(r#"{"password":"AliceStrong!2026","code":"000000"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_code.status(), StatusCode::UNAUTHORIZED);
+
+    // POST /auth/mfa/disable succeeds with BOTH valid password AND valid TOTP code -> 204 No Content.
+    let ok_disable = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/auth/mfa/disable")
+                .header(CONTENT_TYPE, "application/json")
+                .header(COOKIE, format!("unbatch_sid={}", s1.token.expose()))
+                .body(Body::from(format!(r#"{{"password":"AliceStrong!2026","code":"{live_code}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(ok_disable.status(), StatusCode::NO_CONTENT);
     let updated = store.find_by_id(&alice.id).await.unwrap().unwrap();
     assert!(!updated.totp_enabled);
     assert!(updated.totp_secret_enc.is_none());
     assert!(updated.recovery_hashes.is_empty());
+    assert_eq!(updated.failed_attempts, 0);
 
     // Passwordless external user (OIDC) can disable TOTP using a valid TOTP code, AND admin_reset_totp revokes sessions.
     let mut oidc_user = UserRecord::new("u-oidc-mfa", "oidc_bob", now_unix_secs());
@@ -424,7 +460,16 @@ async fn scoped_api_tokens_crud_auth_disable_invalidation_and_anti_escalation() 
     let raw_token = created_json["token"].as_str().unwrap().to_owned();
     assert!(raw_token.starts_with("ubt_"));
     let token_id = created_json["metadata"]["id"].as_str().unwrap().to_owned();
-    assert!(audit.events().iter().any(|e| e.event_type == AuditEventType::AuthTokenCreated));
+    let created_ev = audit
+        .events()
+        .into_iter()
+        .find(|e| e.event_type == AuditEventType::AuthTokenCreated)
+        .expect("AuthTokenCreated audit event expected");
+    assert_eq!(
+        created_ev.details.get("token_name").map(String::as_str),
+        Some("ci-reader"),
+        "token_name must not be redacted in AUTH_TOKEN_CREATED"
+    );
 
     // List tokens via GET /auth/tokens -> contains metadata, never raw token.
     let list_resp = app
@@ -511,7 +556,27 @@ async fn scoped_api_tokens_crud_auth_disable_invalidation_and_anti_escalation() 
     let summary: ApiTokenSummary = serde_json::from_str(&body_str(del_resp).await).unwrap();
     assert!(!summary.is_active);
     assert!(svc.authenticate_api_token(&raw_token).await.is_err());
-    assert!(audit.events().iter().any(|e| e.event_type == AuditEventType::AuthTokenRevoked));
+    let revoked_count_first =
+        audit.events().iter().filter(|e| e.event_type == AuditEventType::AuthTokenRevoked).count();
+    assert_eq!(revoked_count_first, 1);
+
+    // Repeating DELETE /auth/tokens/{id} returns 404 and MUST NOT emit a duplicate AUTH_TOKEN_REVOKED audit event!
+    let del_again = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/auth/tokens/{token_id}"))
+                .header(COOKIE, format!("unbatch_sid={}", session.token.expose()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
+    let revoked_count_second =
+        audit.events().iter().filter(|e| e.event_type == AuditEventType::AuthTokenRevoked).count();
+    assert_eq!(revoked_count_second, 1, "repeated DELETE must not emit duplicate AUTH_TOKEN_REVOKED");
 
     // Revoking non-existent token returns 404 Not Found.
     let not_found = app
@@ -1062,4 +1127,522 @@ async fn audit_auto_sanitizes_details_logout_clears_csrf_and_safe_redirect_helpe
         logout_resp.headers().get_all(SET_COOKIE).iter().filter_map(|v| v.to_str().ok()).collect();
     assert!(set_cookies.iter().any(|c| c.starts_with("unbatch_sid=") && c.contains("Max-Age=0")));
     assert!(set_cookies.iter().any(|c| c.starts_with("unbatch_csrf=") && c.contains("Max-Age=0")));
+}
+
+// ── 7. Round-2 Security Hardening Regression Suite ─────────────────────────
+
+#[tokio::test]
+async fn totp_default_fail_closed_reenroll_toctou_and_setup_rate_limit() {
+    use unbatch_auth::http_axum::ClientIpSource;
+
+    // Default AuthConfig has allow_totp_reenroll == false.
+    assert!(!AuthConfig::default().allow_totp_reenroll);
+
+    let mut cfg = AuthConfig::default();
+    cfg.rate_limit.max_attempts_per_ip = 2;
+    let (svc, store, _audit) = AuthService::in_memory(cfg);
+    let svc = Arc::new(svc.with_master_key(MasterKey::generate()));
+
+    svc.ensure_bootstrap_admin(
+        BootstrapAdminConfig::new("toctou", SecretString::new("StrongPass!2026")).with_must_change_password(false),
+    )
+    .await
+    .unwrap();
+    let user = store.find_by_username("toctou").await.unwrap().unwrap();
+    let ctx = RequestContext::new(Some("10.0.1.1".into()), None);
+
+    // Begin pending enrollment while TOTP is disabled.
+    let enroll = svc.begin_totp_enrollment(&user.id).await.unwrap();
+    let raw = base32_decode(enroll.secret_base32.expose()).unwrap();
+    let code = totp_at_time(&raw, now_unix_secs()).unwrap();
+
+    // Simulate concurrent race: another request commits TOTP first!
+    store.enable_totp(&user.id, true).await.unwrap();
+
+    // Confirming the racing pending enrollment MUST fail closed with Forbidden when allow_totp_reenroll == false!
+    let err = svc.confirm_totp_enrollment(&user.id, &code, &ctx).await.unwrap_err();
+    assert!(matches!(err, AuthError::Forbidden(_)));
+
+    // Verify /auth/mfa/setup enforces IP rate limit (429 on 3rd request).
+    let sess = svc
+        .issue_session(
+            &user,
+            AuthMethod::Local,
+            vec![unbatch_auth::Amr::Pwd],
+            user.id.clone(),
+            Default::default(),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let app = auth_router(AuthHttpState::new(
+        Arc::clone(&svc),
+        AuthHttpConfig::new()
+            .with_allow_any_origin_insecure(true)
+            .with_require_csrf_header(false)
+            .with_client_ip_source(ClientIpSource::SingleHeader("x-real-ip".into())),
+    ));
+    let mut statuses = Vec::new();
+    for _ in 0..3 {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/auth/mfa/setup")
+                    .header("x-real-ip", "203.0.113.55")
+                    .header(COOKIE, format!("unbatch_sid={}", sess.token.expose()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        statuses.push(resp.status());
+    }
+    assert_eq!(statuses[0], StatusCode::FORBIDDEN);
+    assert_eq!(statuses[1], StatusCode::FORBIDDEN);
+    assert_eq!(statuses[2], StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn logout_is_strictly_local_and_logout_with_redirect_rejects_revoked_sessions() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{addr}");
+    let issuer_clone = issuer.clone();
+    let router = Router::new().route(
+        "/.well-known/openid-configuration",
+        get(move || {
+            let hits_c = Arc::clone(&hits_clone);
+            let iss = issuer_clone.clone();
+            async move {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                Json(json!({
+                    "issuer": iss,
+                    "authorization_endpoint": format!("{iss}/authorize"),
+                    "token_endpoint": format!("{iss}/token"),
+                    "jwks_uri": format!("{iss}/jwks.json"),
+                    "end_session_endpoint": format!("{iss}/logout"),
+                }))
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let oidc_cfg =
+        OidcProviderConfig::new("corp", &issuer, "cid", "http://127.0.0.1/cb").with_allow_insecure_http(true);
+    let oidc = OidcProvider::new(oidc_cfg).unwrap();
+    let (svc, store, _audit) = AuthService::in_memory(AuthConfig::default());
+    let mk = MasterKey::generate();
+    let svc = svc.with_master_key(mk.clone()).with_oidc_provider(oidc);
+
+    let now = now_unix_secs();
+    let mut u = UserRecord::new("u-oidc-lo", "lo_user", now);
+    u.external_provider = Some("oidc:corp".into());
+    u.external_sub = Some("sub-lo".into());
+    store.create_user(u.clone()).await.unwrap();
+    let ctx = RequestContext::new(Some("127.0.0.1".into()), None);
+
+    // Issue two OIDC sessions with provider_name and encrypted id_token_hint.
+    let s1 = svc
+        .issue_session(&u, AuthMethod::Oidc, vec![unbatch_auth::Amr::Sso], "sub-lo".into(), Default::default(), &ctx)
+        .await
+        .unwrap();
+    let s2 = svc
+        .issue_session(&u, AuthMethod::Oidc, vec![unbatch_auth::Amr::Sso], "sub-lo".into(), Default::default(), &ctx)
+        .await
+        .unwrap();
+    for s in [&s1, &s2] {
+        let mut rec = store.find_by_token_hash(&sha256_hex(s.token.expose().as_bytes())).await.unwrap().unwrap();
+        rec.provider_name = Some("corp".into());
+        rec.session_secret_enc =
+            Some(mk.encrypt_aead(b"unbatch-auth:session-secret:v1", rec.session_id.as_bytes(), b"hint-jwt").unwrap());
+        store.create_session(rec).await.unwrap();
+    }
+
+    // 1. logout() MUST be strictly local: ZERO OIDC discovery HTTP hits!
+    svc.logout(s1.token.expose(), &ctx).await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "logout() must never perform OIDC discovery I/O");
+    assert!(svc.authenticate_session_token(s1.token.expose()).await.is_err());
+
+    // 2. logout_with_redirect() on ALREADY-REVOKED s1 MUST return Ok(None) with ZERO OIDC discovery hits!
+    let none_url = svc.logout_with_redirect(s1.token.expose(), None, &ctx).await.unwrap();
+    assert!(none_url.is_none());
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "logout_with_redirect on revoked session must not hit OIDC IdP");
+
+    // 3. logout_with_redirect() on ACTIVE s2 revokes first and returns IdP logout URL with decrypted id_token_hint!
+    let url =
+        svc.logout_with_redirect(s2.token.expose(), Some("https://app.example.com"), &ctx).await.unwrap().unwrap();
+    assert!(url.contains("id_token_hint=hint-jwt"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(svc.authenticate_session_token(s2.token.expose()).await.is_err());
+
+    // Calling logout_with_redirect() a second time on s2 returns Ok(None).
+    assert!(svc.logout_with_redirect(s2.token.expose(), None, &ctx).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn ldap_disable_totp_enforces_dual_factor_and_handles_collision_suffix() {
+    let url = start_mock_ldap_dir("jdoe", "uid=jdoe,dc=corp,dc=local", "LdapPass!2026").await;
+    let mut cfg = LdapConfig::active_directory(
+        &url,
+        "cn=svc,dc=corp,dc=local",
+        SecretString::new("svc-secret"),
+        "dc=corp,dc=local",
+    )
+    .with_name("corp_dir");
+    cfg.allow_insecure_plaintext = true;
+    cfg.use_starttls = false;
+    cfg.user_filter = "(uid={username})".into();
+    let prov = LdapProvider::new(cfg).unwrap();
+
+    let (svc, store, _audit) = AuthService::in_memory(AuthConfig::default());
+    let svc = svc.with_master_key(MasterKey::generate()).with_ldap_provider(prov);
+    let now = now_unix_secs();
+    let ctx = RequestContext::new(Some("127.0.0.1".into()), None);
+
+    // Pre-create collision-suffixed LDAP user: `jdoe@ldap:corp_dir_a1b2c3d4`.
+    let mut ldap_user = UserRecord::new("u-ldap-col", "jdoe@ldap:corp_dir_a1b2c3d4", now);
+    ldap_user.external_provider = Some("ldap:corp_dir".into());
+    ldap_user.external_sub = Some("uid=jdoe,dc=corp,dc=local".into());
+    store.create_user(ldap_user.clone()).await.unwrap();
+
+    let enroll = svc.begin_totp_enrollment(&ldap_user.id).await.unwrap();
+    let raw = base32_decode(enroll.secret_base32.expose()).unwrap();
+    let prev = totp_at_time(&raw, now - 30).unwrap();
+    svc.confirm_totp_enrollment(&ldap_user.id, &prev, &ctx).await.unwrap();
+
+    let sess = svc
+        .issue_session(
+            &ldap_user,
+            AuthMethod::Ldap,
+            vec![unbatch_auth::Amr::Pwd, unbatch_auth::Amr::Otp],
+            "uid=jdoe,dc=corp,dc=local".into(),
+            Default::default(),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    let live_code = totp_at_time(&raw, now_unix_secs()).unwrap();
+
+    // Missing password -> Forbidden WITHOUT incrementing failed_attempts!
+    let err_missing = svc.disable_totp(&sess.principal, None, Some(&live_code), &ctx).await.unwrap_err();
+    assert!(matches!(err_missing, AuthError::Forbidden(_)));
+    assert_eq!(store.find_by_id(&ldap_user.id).await.unwrap().unwrap().failed_attempts, 0);
+
+    // CRITICAL REGRESSION: Wrong LDAP password + VALID TOTP code MUST BE REJECTED (never ignored)!
+    let err_wrong_pw = svc
+        .disable_totp(&sess.principal, Some(SecretString::new("WrongLdapPass!")), Some(&live_code), &ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(err_wrong_pw, AuthError::InvalidCredentials));
+    assert_eq!(store.find_by_id(&ldap_user.id).await.unwrap().unwrap().failed_attempts, 1);
+    assert!(store.find_by_id(&ldap_user.id).await.unwrap().unwrap().totp_enabled);
+
+    // Valid LDAP password + wrong TOTP code -> rejected!
+    let err_wrong_code = svc
+        .disable_totp(&sess.principal, Some(SecretString::new("LdapPass!2026")), Some("000000"), &ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(err_wrong_code, AuthError::InvalidCredentials));
+
+    // Valid LDAP password + valid TOTP code on collision-suffixed username -> succeeds!
+    svc.disable_totp(&sess.principal, Some(SecretString::new("LdapPass!2026")), Some(&live_code), &ctx).await.unwrap();
+    let after = store.find_by_id(&ldap_user.id).await.unwrap().unwrap();
+    assert!(!after.totp_enabled);
+    assert_eq!(after.failed_attempts, 0);
+}
+
+#[tokio::test]
+async fn api_token_hardening_rollback_validation_must_change_and_has_scope_fail_closed() {
+    use std::collections::BTreeSet;
+    use unbatch_auth::{ApiTokenConfig, ApiTokenRecord, ApiTokenStore, AuditSink, MemoryAuthStore};
+
+    // Prefix validation rejects whitespace and < 2 chars.
+    assert!(ApiTokenConfig::default().with_prefix(" ubt_").validate().is_err());
+    assert!(ApiTokenConfig::default().with_prefix("ubt_ ").validate().is_err());
+    assert!(ApiTokenConfig::default().with_prefix("x").validate().is_err());
+    assert!(ApiTokenConfig::default().with_prefix("my_long_prefix_1").validate().is_ok());
+
+    // ApiTokenRecord::new constructor works cleanly from outside the crate.
+    let rec = ApiTokenRecord::new(
+        "t-1",
+        "u-1",
+        "my-tok",
+        "ubt_12345678",
+        "deadbeef",
+        BTreeSet::from(["read".to_owned()]),
+        1_700_000_000,
+    );
+    assert_eq!(rec.name, "my-tok");
+    assert!(rec.is_active_at(1_700_000_001));
+
+    // Principal::has_scope fails closed for ApiToken with token_scopes == None.
+    let p_api_no_scopes = Principal::new("u-1", "u-1", "alice", AuthMethod::ApiToken, vec![], "tok:1", 100, 200);
+    assert!(!p_api_no_scopes.has_scope("read"));
+    let p_interactive = Principal::new("u-1", "u-1", "alice", AuthMethod::Local, vec![], "sid:1", 100, 200);
+    assert!(p_interactive.has_scope("read"));
+
+    // Long prefix preserves 8 random characters in token_prefix, non-expiring expires_at is JS-safe,
+    // subject uses external_sub, and must_change_password blocks token creation.
+    let cfg = AuthConfig::default().with_api_tokens(ApiTokenConfig::default().with_prefix("my_long_prefix_1"));
+    let (svc, store, _audit) = AuthService::in_memory(cfg);
+    let now = now_unix_secs();
+    let mut u = UserRecord::new("u-tok-1", "tok_owner", now);
+    u.external_sub = Some("ext-sub-999".into());
+    u.must_change_password = true;
+    store.create_user(u.clone()).await.unwrap();
+
+    let ctx = RequestContext::new(Some("127.0.0.1".into()), None);
+    let sess = svc
+        .issue_session(
+            &u,
+            AuthMethod::Local,
+            vec![unbatch_auth::Amr::Pwd],
+            "ext-sub-999".into(),
+            Default::default(),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    // Blocked while must_change_password == true.
+    let err = svc
+        .create_api_token(&sess.principal, "blocked", BTreeSet::from(["read".into()]), None, &ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AuthError::Forbidden(_)));
+
+    // Clear must_change_password and mint non-expiring token.
+    u.must_change_password = false;
+    store.update_user(u).await.unwrap();
+    let issued =
+        svc.create_api_token(&sess.principal, "long-pref", BTreeSet::from(["read".into()]), None, &ctx).await.unwrap();
+    assert_eq!(issued.metadata.token_prefix.len(), 16 + 8);
+    assert!(issued.metadata.token_prefix.starts_with("my_long_prefix_1"));
+
+    let authed = svc.authenticate_api_token(issued.token.expose()).await.unwrap();
+    assert_eq!(authed.subject, "ext-sub-999");
+    assert_eq!(authed.expires_at, 253_402_300_799);
+    assert!(authed.expires_at < 9_007_199_254_740_991); // JS Number.MAX_SAFE_INTEGER
+
+    // Durable audit failure rolls back (revokes) newly created API token!
+    struct FailSink;
+    #[async_trait]
+    impl AuditSink for FailSink {
+        async fn emit(&self, _event: AuditEvent) -> Result<(), AuthError> {
+            Err(AuthError::storage("audit db down"))
+        }
+    }
+    let store2 = Arc::new(MemoryAuthStore::new());
+    let u2 = UserRecord::new("u-rb", "rb_user", now);
+    store2.create_user(u2.clone()).await.unwrap();
+    let svc2 = AuthService::new(
+        AuthConfig::default().with_require_durable_audit(true),
+        Arc::clone(&store2) as Arc<dyn UserStore>,
+        Arc::clone(&store2) as Arc<dyn SessionStore>,
+        Arc::clone(&store2) as Arc<dyn unbatch_auth::ChallengeStore>,
+        Arc::new(FailSink),
+    )
+    .with_api_token_store(Arc::clone(&store2) as Arc<dyn ApiTokenStore>);
+    let p2 = Principal::new("u-rb", "u-rb", "rb_user", AuthMethod::Local, vec![], "sid-rb", now, now + 600);
+    let err_rb =
+        svc2.create_api_token(&p2, "should-rollback", BTreeSet::from(["read".into()]), None, &ctx).await.unwrap_err();
+    assert!(matches!(err_rb, AuthError::Storage { .. }));
+    let tokens = store2.list_api_tokens_for_user("u-rb").await.unwrap();
+    assert_eq!(tokens.len(), 1);
+    assert!(tokens[0].revoked_at.is_some(), "failed durable audit must roll back newly created API token");
+}
+
+#[tokio::test]
+async fn oidc_probe_bypasses_cache_and_detects_live_failure() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let healthy = Arc::new(AtomicBool::new(true));
+    let h1 = Arc::clone(&healthy);
+    let h2 = Arc::clone(&healthy);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{addr}");
+    let iss1 = issuer.clone();
+    let router = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(move || {
+                let ok = h1.load(Ordering::SeqCst);
+                let iss = iss1.clone();
+                async move {
+                    if !ok {
+                        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"down"})));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "issuer": iss,
+                            "authorization_endpoint": format!("{iss}/authorize"),
+                            "token_endpoint": format!("{iss}/token"),
+                            "jwks_uri": format!("{iss}/jwks.json"),
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/jwks.json",
+            get(move || {
+                let ok = h2.load(Ordering::SeqCst);
+                async move {
+                    if !ok {
+                        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"down"})));
+                    }
+                    (StatusCode::OK, Json(json!({"keys": []})))
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let cfg = OidcProviderConfig::new("live-idp", &issuer, "cid", "http://127.0.0.1/cb").with_allow_insecure_http(true);
+    let prov = OidcProvider::new(cfg).unwrap();
+
+    // Warm discovery cache + live probe succeeds.
+    assert!(prov.discovery().await.is_ok());
+    assert!(prov.probe().await.is_ok());
+
+    // Flip IdP to unhealthy: cached discovery() still succeeds, but probe() MUST FAIL live!
+    healthy.store(false, Ordering::SeqCst);
+    assert!(prov.discovery().await.is_ok());
+    let probe_err = prov.probe().await.unwrap_err();
+    assert!(matches!(probe_err, AuthError::ProviderUnavailable { .. }));
+}
+
+#[tokio::test]
+async fn break_glass_local_login_survives_broken_resolvers_and_unknown_providers_are_rate_limited() {
+    use unbatch_auth::http_axum::ClientIpSource;
+
+    struct BrokenResolver;
+    #[async_trait]
+    impl OidcProviderResolver for BrokenResolver {
+        async fn resolve_oidc_provider(&self, _name: &str) -> Result<Option<Arc<OidcProvider>>, AuthError> {
+            Err(AuthError::storage("oidc db offline"))
+        }
+        async fn list_oidc_provider_names(&self) -> Result<Vec<String>, AuthError> {
+            Err(AuthError::storage("oidc db offline"))
+        }
+    }
+    #[async_trait]
+    impl LdapProviderResolver for BrokenResolver {
+        async fn resolve_ldap_provider(&self, _name: &str) -> Result<Option<Arc<LdapProvider>>, AuthError> {
+            Err(AuthError::storage("ldap db offline"))
+        }
+        async fn list_ldap_providers(&self) -> Result<Vec<(String, Arc<LdapProvider>)>, AuthError> {
+            Err(AuthError::storage("ldap db offline"))
+        }
+    }
+
+    let mut cfg = AuthConfig::default();
+    cfg.rate_limit.max_attempts_per_ip = 2;
+    let (svc, store, _audit) = AuthService::in_memory(cfg);
+    svc.ensure_bootstrap_admin(
+        BootstrapAdminConfig::new("bg_admin", SecretString::new("BreakGlass!2026")).with_must_change_password(false),
+    )
+    .await
+    .unwrap();
+    let svc = Arc::new(
+        svc.with_oidc_provider_resolver(Arc::new(BrokenResolver)).with_ldap_provider_resolver(Arc::new(BrokenResolver)),
+    );
+
+    let app = auth_router(AuthHttpState::new(
+        Arc::clone(&svc),
+        AuthHttpConfig::new()
+            .with_allow_any_origin_insecure(true)
+            .with_require_csrf_header(false)
+            .with_client_ip_source(ClientIpSource::SingleHeader("x-real-ip".into())),
+    ));
+
+    // Break-glass explicit `"provider":"local"` succeeds even though both resolvers return Err!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/auth/login")
+                .header(CONTENT_TYPE, "application/json")
+                .header("x-real-ip", "198.51.100.10")
+                .body(Body::from(r#"{"username":"bg_admin","password":"BreakGlass!2026","provider":"local"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // OIDC callback rate-limits BEFORE hitting resolver on unknown/broken provider!
+    let mut cb_statuses = Vec::new();
+    for _ in 0..3 {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/auth/oidc/nonexistent/callback?code=x&state=y")
+                    .header("x-real-ip", "198.51.100.99")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        cb_statuses.push(r.status());
+    }
+    assert_eq!(cb_statuses[2], StatusCode::TOO_MANY_REQUESTS);
+
+    // Disabled admin still satisfies has_user_with_role (prevents unwanted re-bootstrap on restart).
+    let admin = store.find_by_username("bg_admin").await.unwrap().unwrap();
+    store.set_user_disabled(&admin.id, true).await.unwrap();
+    assert!(store.has_user_with_role("admin").await.unwrap());
+    assert!(
+        svc.ensure_bootstrap_admin(BootstrapAdminConfig::new("recreated", SecretString::new("NewAdmin!2026")))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Provider name validation rejects "local" and leading/trailing whitespace.
+    let mut bad_ldap = LdapConfig::active_directory("ldaps://ad.local:636", "cn=svc", SecretString::new("pw"), "dc=x")
+        .with_name("local");
+    assert!(bad_ldap.validate().is_err());
+    bad_ldap.name = " corp ".into();
+    assert!(bad_ldap.validate().is_err());
+
+    assert!(
+        OidcProvider::new(OidcProviderConfig::new(
+            " corp",
+            "https://idp.example.com",
+            "cid",
+            "https://app.example.com/cb"
+        ))
+        .is_err()
+    );
+
+    // touch_interval_secs == 0 bypasses SessionCache completely.
+    let mut cfg0 = AuthConfig::default();
+    cfg0.session.touch_interval_secs = 0;
+    let (svc0, store0, _audit0) = AuthService::in_memory(cfg0);
+    let cache0 = Arc::new(SessionCache::new(16, Duration::from_secs(60)));
+    let svc0 = svc0.with_session_cache(Arc::clone(&cache0));
+    let u0 = UserRecord::new("u0", "u0", now_unix_secs());
+    store0.create_user(u0.clone()).await.unwrap();
+    let s0 = svc0
+        .issue_session(&u0, AuthMethod::Local, vec![], "u0".into(), Default::default(), &RequestContext::default())
+        .await
+        .unwrap();
+    let _ = svc0.authenticate_session_token(s0.token.expose()).await.unwrap();
+    assert!(cache0.is_empty(), "touch_interval_secs == 0 must not populate SessionCache");
 }

@@ -483,6 +483,15 @@ impl SiemFraming {
     }
 }
 
+impl fmt::Display for SiemFraming {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OctetCounted => f.write_str("octet_counted"),
+            Self::Newline => f.write_str("newline"),
+        }
+    }
+}
+
 /// TCP Syslog/CEF sink (RFC 5424 frames) with configurable framing (default newline-delimited),
 /// bounded I/O timeouts, and persistent connection reuse (automatically reconnecting once on broken pipe).
 pub struct TcpCefSink {
@@ -755,6 +764,14 @@ mod tests {
         assert_eq!(format_rfc3339_utc_ms(0), "1970-01-01T00:00:00.000Z");
         // 2026-12-09T00:00:00.123Z -> 1796774400123
         assert_eq!(format_rfc3339_utc_ms(1_796_774_400_123), "2026-12-09T00:00:00.123Z");
+    }
+
+    #[test]
+    fn siem_framing_display_and_frame_formats() {
+        assert_eq!(SiemFraming::OctetCounted.to_string(), "octet_counted");
+        assert_eq!(SiemFraming::Newline.to_string(), "newline");
+        assert_eq!(SiemFraming::OctetCounted.frame("hello"), "5 hello");
+        assert_eq!(SiemFraming::Newline.frame("hello"), "hello\n");
     }
 
     #[tokio::test]

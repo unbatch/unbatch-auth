@@ -347,8 +347,13 @@ async fn read_capped_body(mut resp: reqwest::Response, max_bytes: usize, label: 
 
 impl OidcProvider {
     pub fn new(mut config: OidcProviderConfig) -> Result<Self, AuthError> {
-        if config.name.trim().is_empty() || config.client_id.trim().is_empty() {
-            return Err(AuthError::config("OIDC name and client_id are required"));
+        if config.name.is_empty() || config.name != config.name.trim() || config.name.chars().any(char::is_control) {
+            return Err(AuthError::config(
+                "OIDC provider name cannot be empty, contain control characters, or have leading/trailing whitespace",
+            ));
+        }
+        if config.client_id.trim().is_empty() {
+            return Err(AuthError::config("OIDC client_id is required"));
         }
         if config.challenge_ttl_secs < 1 {
             return Err(AuthError::config("OIDC challenge_ttl_secs must be >= 1"));
@@ -377,10 +382,12 @@ impl OidcProvider {
         &self.config
     }
 
-    /// Executes a live OIDC Discovery probe (validating issuer & HTTPS endpoints) and returns metadata + latency.
+    /// Executes a live OIDC Discovery and JWKS probe (bypassing the local cache, validating issuer,
+    /// HTTPS endpoints, and live `jwks_uri` reachability) and returns metadata + latency.
     pub async fn probe(&self) -> Result<OidcProbeResult, AuthError> {
         let started = std::time::Instant::now();
-        let doc = self.discovery().await?;
+        let doc = self.fetch_discovery_live().await?;
+        let _keys = self.fetch_jwks_live(&doc.jwks_uri).await?;
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let has_end_session_endpoint =
             self.config.end_session_endpoint_override.is_some() || doc.end_session_endpoint.is_some();
@@ -394,30 +401,7 @@ impl OidcProvider {
         })
     }
 
-    /// Fetches or returns the cached OIDC discovery document (with TTL + singleflight refresh).
-    pub async fn discovery(&self) -> Result<OidcDiscoveryDocument, AuthError> {
-        let now = now_unix_secs();
-        let ttl = self.config.discovery_ttl_secs.max(1);
-        {
-            let guard = self.cache.read().await;
-            if let Some(doc) = &guard.discovery
-                && now.saturating_sub(guard.discovery_fetched_unix) < ttl
-            {
-                return Ok(doc.clone());
-            }
-        }
-
-        let _refresh_guard = self.discovery_refresh_lock.lock().await;
-        let now = now_unix_secs();
-        {
-            let guard = self.cache.read().await;
-            if let Some(doc) = &guard.discovery
-                && now.saturating_sub(guard.discovery_fetched_unix) < ttl
-            {
-                return Ok(doc.clone());
-            }
-        }
-
+    async fn fetch_discovery_live(&self) -> Result<OidcDiscoveryDocument, AuthError> {
         let base = self.config.issuer_url.trim().trim_end_matches('/');
         let well_known = format!("{base}/.well-known/openid-configuration");
         let resp = self
@@ -457,7 +441,49 @@ impl OidcProvider {
             validate_oidc_url(end_sess, self.config.allow_insecure_http, "end_session_endpoint", false)
                 .map_err(|e| AuthError::provider_unavailable(e.to_string()))?;
         }
+        Ok(doc)
+    }
 
+    async fn fetch_jwks_live(&self, jwks_uri: &str) -> Result<Vec<Jwk>, AuthError> {
+        let resp = self
+            .http
+            .get(jwks_uri)
+            .send()
+            .await
+            .map_err(|e| AuthError::provider_unavailable_with_source("JWKS fetch failed", e))?;
+        let status = resp.status();
+        let bytes = read_capped_body(resp, MAX_OIDC_HTTP_BODY_BYTES, "jwks").await?;
+        if !status.is_success() {
+            return Err(AuthError::provider_unavailable(format!("JWKS HTTP {status}")));
+        }
+        parse_jwks_resilient(&bytes)
+    }
+
+    /// Fetches or returns the cached OIDC discovery document (with TTL + singleflight refresh).
+    pub async fn discovery(&self) -> Result<OidcDiscoveryDocument, AuthError> {
+        let now = now_unix_secs();
+        let ttl = self.config.discovery_ttl_secs.max(1);
+        {
+            let guard = self.cache.read().await;
+            if let Some(doc) = &guard.discovery
+                && now.saturating_sub(guard.discovery_fetched_unix) < ttl
+            {
+                return Ok(doc.clone());
+            }
+        }
+
+        let _refresh_guard = self.discovery_refresh_lock.lock().await;
+        let now = now_unix_secs();
+        {
+            let guard = self.cache.read().await;
+            if let Some(doc) = &guard.discovery
+                && now.saturating_sub(guard.discovery_fetched_unix) < ttl
+            {
+                return Ok(doc.clone());
+            }
+        }
+
+        let doc = self.fetch_discovery_live().await?;
         let mut guard = self.cache.write().await;
         guard.discovery = Some(doc.clone());
         guard.discovery_fetched_unix = now;
@@ -737,19 +763,7 @@ impl OidcProvider {
             self.cache.write().await.last_jwks_attempt_unix = now;
         }
 
-        let resp = self
-            .http
-            .get(jwks_uri)
-            .send()
-            .await
-            .map_err(|e| AuthError::provider_unavailable_with_source("JWKS fetch failed", e))?;
-        let status = resp.status();
-        let bytes = read_capped_body(resp, MAX_OIDC_HTTP_BODY_BYTES, "jwks").await?;
-        if !status.is_success() {
-            return Err(AuthError::provider_unavailable(format!("JWKS HTTP {status}")));
-        }
-
-        let keys = parse_jwks_resilient(&bytes)?;
+        let keys = self.fetch_jwks_live(jwks_uri).await?;
         let selected = select_jwk(&keys, kid, alg).cloned();
         {
             let mut guard = self.cache.write().await;

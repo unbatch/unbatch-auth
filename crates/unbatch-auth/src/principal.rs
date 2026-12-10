@@ -163,12 +163,13 @@ impl Principal {
         self.auth_method == AuthMethod::ApiToken
     }
 
-    /// Returns `true` if the principal satisfies `required_scope`: always `true` for interactive
-    /// sessions (`token_scopes == None`), or checks membership for scoped API tokens.
+    /// Returns `true` if the principal satisfies `required_scope`: `true` for interactive
+    /// sessions (`token_scopes == None` and not `AuthMethod::ApiToken`), checks membership when
+    /// `token_scopes == Some(scopes)`, and fails closed (`false`) if an API token carries no scopes.
     #[must_use]
     pub fn has_scope(&self, required_scope: &str) -> bool {
         match &self.token_scopes {
-            None => true,
+            None => !self.is_api_token(),
             Some(scopes) => scopes.contains(required_scope),
         }
     }

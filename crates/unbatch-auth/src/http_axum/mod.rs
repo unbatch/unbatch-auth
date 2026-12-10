@@ -1020,35 +1020,44 @@ where
     if body.username.len() > MAX_USERNAME_BYTES || body.password.len() > MAX_PASSWORD_BYTES {
         return bad_request_response("Login field exceeds maximum allowed length");
     }
+    let now = crate::crypto::now_unix_secs();
+    if let Err(err) = auth_state.service.check_ip_rate_limit(&ctx, now) {
+        return AuthHttpError(err).into_response();
+    }
     let password = SecretString::new(body.password.clone());
 
-    let active = match auth_state.service.active_providers_async().await {
-        Ok(a) => a,
-        Err(e) => return AuthHttpError(e).into_response(),
-    };
     let issued_res = match body.provider.as_deref() {
-        #[cfg(feature = "ldap")]
-        Some("ldap") => {
-            if !active.ldap {
-                emit_access_denied(&auth_state.service, &ctx, "ldap_provider_not_configured").await;
-                Err(AuthError::Forbidden("LDAP login provider is not configured".into()))
-            } else {
-                auth_state.service.login_ldap(&body.username, password, &ctx).await
-            }
-        }
         #[cfg(feature = "local")]
         Some("local") => {
-            if !active.local {
+            // Break-glass local login MUST NOT depend on dynamic OIDC/LDAP resolvers.
+            if !auth_state.service.active_providers().local {
                 emit_access_denied(&auth_state.service, &ctx, "local_provider_disabled").await;
                 Err(AuthError::Forbidden("local login provider is disabled".into()))
             } else {
-                auth_state.service.login_local(&body.username, password, &ctx).await
+                auth_state.service.login_local_inner(&body.username, password, &ctx, now).await
             }
         }
         #[cfg(feature = "ldap")]
-        Some(slug) if active.ldap_providers.iter().any(|p| p == slug) => {
-            auth_state.service.login_ldap_provider(slug, &body.username, password, &ctx).await
+        Some("ldap") => match auth_state.service.has_ldap_providers().await {
+            Ok(true) => auth_state.service.login_ldap_inner(&body.username, password, &ctx, now).await,
+            Ok(false) => {
+                emit_access_denied(&auth_state.service, &ctx, "ldap_provider_not_configured").await;
+                Err(AuthError::Forbidden("LDAP login provider is not configured".into()))
+            }
+            Err(err) => Err(err),
+        },
+        #[cfg(feature = "ldap")]
+        Some(slug) => {
+            match auth_state.service.login_ldap_provider_if_exists(slug, &body.username, password, &ctx, now).await {
+                Ok(Some(issued)) => Ok(issued),
+                Ok(None) => {
+                    emit_access_denied(&auth_state.service, &ctx, "unsupported_login_provider").await;
+                    Err(AuthError::Forbidden("unsupported login provider".into()))
+                }
+                Err(err) => Err(err),
+            }
         }
+        #[cfg(not(feature = "ldap"))]
         Some(_) => {
             emit_access_denied(&auth_state.service, &ctx, "unsupported_login_provider").await;
             Err(AuthError::Forbidden("unsupported login provider".into()))
@@ -1056,29 +1065,35 @@ where
         None => {
             #[cfg(all(feature = "ldap", feature = "local"))]
             {
-                if !active.ldap && !active.local {
-                    emit_access_denied(&auth_state.service, &ctx, "no_password_provider_enabled").await;
-                    Err(AuthError::Forbidden("no password login provider is enabled".into()))
-                } else {
-                    auth_state.service.login_ldap_or_local(&body.username, password, &ctx).await
+                let local_enabled = auth_state.service.active_providers().local;
+                match auth_state.service.has_ldap_providers().await {
+                    Ok(false) if !local_enabled => {
+                        emit_access_denied(&auth_state.service, &ctx, "no_password_provider_enabled").await;
+                        Err(AuthError::Forbidden("no password login provider is enabled".into()))
+                    }
+                    Ok(false) => auth_state.service.login_local_inner(&body.username, password, &ctx, now).await,
+                    Ok(true) => auth_state.service.login_ldap_or_local_inner(&body.username, password, &ctx, now).await,
+                    Err(err) => Err(err),
                 }
             }
             #[cfg(all(feature = "local", not(feature = "ldap")))]
             {
-                if !active.local {
+                if !auth_state.service.active_providers().local {
                     emit_access_denied(&auth_state.service, &ctx, "local_provider_disabled").await;
                     Err(AuthError::Forbidden("local login provider is disabled".into()))
                 } else {
-                    auth_state.service.login_local(&body.username, password, &ctx).await
+                    auth_state.service.login_local_inner(&body.username, password, &ctx, now).await
                 }
             }
             #[cfg(all(feature = "ldap", not(feature = "local")))]
             {
-                if !active.ldap {
-                    emit_access_denied(&auth_state.service, &ctx, "ldap_provider_not_configured").await;
-                    Err(AuthError::Forbidden("LDAP login provider is not configured".into()))
-                } else {
-                    auth_state.service.login_ldap(&body.username, password, &ctx).await
+                match auth_state.service.has_ldap_providers().await {
+                    Ok(true) => auth_state.service.login_ldap_inner(&body.username, password, &ctx, now).await,
+                    Ok(false) => {
+                        emit_access_denied(&auth_state.service, &ctx, "ldap_provider_not_configured").await;
+                        Err(AuthError::Forbidden("LDAP login provider is not configured".into()))
+                    }
+                    Err(err) => Err(err),
                 }
             }
         }
@@ -1256,6 +1271,7 @@ where
     let auth_state = AuthHttpState::from_ref(&state);
     let ctx = request_context(&headers, &auth_state.http_config, peer_ip);
     verify_csrf_and_audit(&auth_state, &headers, &ctx, true).await?;
+    auth_state.service.check_ip_rate_limit(&ctx, crate::crypto::now_unix_secs())?;
     let principal = authenticate_interactive_principal(&auth_state, &headers, &ctx).await?;
     let enroll = auth_state.service.begin_totp_enrollment(&principal.user_id).await?;
     Ok(Json(MfaSetupResponse {
@@ -1656,6 +1672,10 @@ where
 {
     let auth_state = AuthHttpState::from_ref(&state);
     let ctx = request_context(&headers, &auth_state.http_config, peer_ip);
+    let now = crate::crypto::now_unix_secs();
+    if let Err(err) = auth_state.service.check_ip_rate_limit(&ctx, now) {
+        return AuthHttpError(err).into_response();
+    }
 
     // Reject unknown providers with 403 Forbidden (never 500) without disturbing any valid state cookie.
     match auth_state.service.oidc_provider_challenge_ttl_secs(&provider).await {
@@ -1670,9 +1690,6 @@ where
     let Query(query) = match query_res {
         Ok(q) => q,
         Err(_) => {
-            if let Err(err) = auth_state.service.check_ip_rate_limit(&ctx, crate::crypto::now_unix_secs()) {
-                return AuthHttpError(err).into_response();
-            }
             audit_oidc_failure_logged(&auth_state.service, &provider, "oidc_callback_malformed_query", None, &ctx)
                 .await;
             return oidc_error_response(&auth_state.http_config, AuthError::InvalidChallenge);
@@ -1681,9 +1698,6 @@ where
 
     // Gracefully handle standard OIDC / OAuth 2.0 IdP error redirects (`?error=...&error_description=...`).
     if let Some(raw_err) = query.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Err(err) = auth_state.service.check_ip_rate_limit(&ctx, crate::crypto::now_unix_secs()) {
-            return AuthHttpError(err).into_response();
-        }
         // Only discard server-side state AND clear the state cookie when the caller holds the matching
         // state cookie for this provider (prevents cross-site GET DoS from wiping an in-flight login).
         let mut cookie_matches = false;
@@ -1719,9 +1733,6 @@ where
         query.code.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         query.state.as_deref().map(str::trim).filter(|s| !s.is_empty()),
     ) else {
-        if let Err(err) = auth_state.service.check_ip_rate_limit(&ctx, crate::crypto::now_unix_secs()) {
-            return AuthHttpError(err).into_response();
-        }
         audit_oidc_failure_logged(&auth_state.service, &provider, "oidc_callback_missing_code_or_state", None, &ctx)
             .await;
         return oidc_error_response(&auth_state.http_config, AuthError::InvalidChallenge);
@@ -1734,14 +1745,15 @@ where
     let state_cookie_ok = extract_cookie_value(&headers, &auth_state.http_config.oidc_state_cookie_name)
         .is_some_and(|ck| crate::crypto::ct_eq(ck.as_bytes(), expected_state_hash.as_bytes()));
     if !state_cookie_ok {
-        if let Err(err) = auth_state.service.check_ip_rate_limit(&ctx, crate::crypto::now_unix_secs()) {
-            return AuthHttpError(err).into_response();
-        }
         audit_oidc_failure_logged(&auth_state.service, &provider, "oidc_state_cookie_mismatch", None, &ctx).await;
         return oidc_error_response(&auth_state.http_config, AuthError::InvalidChallenge);
     }
 
-    let (issued, redirect_to) = match auth_state.service.complete_oidc_callback(&provider, code, cb_state, &ctx).await {
+    let (issued, redirect_to) = match auth_state
+        .service
+        .complete_oidc_callback_inner(&provider, code, cb_state, &ctx, now)
+        .await
+    {
         Ok(res) => res,
         Err(AuthError::MfaRequired { challenge_token }) => {
             if let Some(ref mfa_path) = auth_state.http_config.oidc_mfa_redirect_path

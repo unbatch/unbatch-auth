@@ -56,9 +56,11 @@ impl ApiTokenConfig {
     }
 
     pub fn validate(&self) -> Result<(), AuthError> {
-        let p = self.prefix.trim();
-        if p.is_empty() || p.len() > 16 || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-            return Err(AuthError::config("api_tokens.prefix must be 1..=16 ASCII alphanumeric/'_'/'-' characters"));
+        let p = self.prefix.as_str();
+        if p.len() < 2 || p.len() > 16 || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return Err(AuthError::config(
+                "api_tokens.prefix must be 2..=16 ASCII alphanumeric/'_'/'-' characters without whitespace",
+            ));
         }
         if self.max_expiry_days == 0 {
             return Err(AuthError::config("api_tokens.max_expiry_days must be >= 1"));
@@ -107,6 +109,32 @@ impl fmt::Debug for ApiTokenRecord {
 }
 
 impl ApiTokenRecord {
+    /// Creates a new active [`ApiTokenRecord`] with `last_used_at = None`, `expires_at = None`,
+    /// and `revoked_at = None`.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        user_id: impl Into<String>,
+        name: impl Into<String>,
+        token_prefix: impl Into<String>,
+        token_hash: impl Into<String>,
+        scopes: BTreeSet<String>,
+        created_at: i64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            user_id: user_id.into(),
+            name: name.into(),
+            token_prefix: token_prefix.into(),
+            token_hash: token_hash.into(),
+            scopes,
+            last_used_at: None,
+            expires_at: None,
+            revoked_at: None,
+            created_at,
+        }
+    }
+
     /// Returns `true` if the token is neither revoked nor expired at `now_unix`.
     #[must_use]
     pub fn is_active_at(&self, now_unix: i64) -> bool {
@@ -179,9 +207,10 @@ pub trait ApiTokenStore: Send + Sync {
 
     async fn touch_api_token(&self, token_id: &str, last_used_at: i64) -> Result<(), AuthError>;
 
-    /// Revokes an API token by `token_id`. When `owner_user_id` is `Some(uid)`, revokes ONLY
+    /// Revokes an active API token by `token_id`. When `owner_user_id` is `Some(uid)`, revokes ONLY
     /// if the token belongs to `uid`; when `None`, revokes regardless of owner (admin path).
-    /// Returns the updated record if found, or `Ok(None)` if not found / not owned.
+    /// Returns the updated record ONLY if the token transitioned from active (`revoked_at IS NULL`)
+    /// to revoked, or `Ok(None)` if not found, not owned, or already revoked.
     async fn revoke_api_token(
         &self,
         token_id: &str,

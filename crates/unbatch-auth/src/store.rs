@@ -99,12 +99,13 @@ pub trait UserStore: Send + Sync {
         user_id: &str,
         password_hash: String,
     ) -> Result<(), AuthError> {
-        self.update_password_hash(user_id, password_hash).await?;
-        self.reset_login_failures(user_id).await
+        let _ = (user_id, password_hash);
+        Err(AuthError::storage("UserStore::update_password_and_clear_must_change is not implemented by this store"))
     }
 
-    /// Returns `true` if at least one user exists holding `role` (case-insensitive check recommended).
-    /// Used by idempotent admin bootstrap (`AuthService::ensure_bootstrap_admin`).
+    /// Returns `true` if at least one user exists holding `role` (including disabled accounts;
+    /// case-insensitive check recommended). Used by idempotent admin bootstrap
+    /// (`AuthService::ensure_bootstrap_admin`).
     async fn has_user_with_role(&self, role: &str) -> Result<bool, AuthError> {
         let _ = role;
         Err(AuthError::storage("UserStore::has_user_with_role is not implemented by this store"))
@@ -112,8 +113,8 @@ pub trait UserStore: Send + Sync {
 
     /// Atomically disables TOTP and wipes `totp_secret_enc`, `totp_last_step`, and `recovery_hashes`.
     async fn clear_totp(&self, user_id: &str) -> Result<(), AuthError> {
-        self.enable_totp(user_id, false).await?;
-        self.replace_recovery_hashes(user_id, Vec::new()).await
+        let _ = user_id;
+        Err(AuthError::storage("UserStore::clear_totp is not implemented by this store"))
     }
 
     /// Increments `failed_attempts` and optionally sets `locked_until`. Returns the updated failure count.
@@ -179,7 +180,7 @@ pub trait SessionStore: Send + Sync {
         revoked_at: i64,
     ) -> Result<u64, AuthError> {
         let _ = (user_id, keep_session_id, revoked_at);
-        Ok(0)
+        Err(AuthError::storage("SessionStore::revoke_other_user_sessions is not implemented by this store"))
     }
     async fn purge_expired(&self, now_unix: i64) -> Result<u64, AuthError>;
 }
@@ -418,7 +419,7 @@ impl UserStore for MemoryAuthStore {
 
     async fn has_user_with_role(&self, role: &str) -> Result<bool, AuthError> {
         let guard = self.users.read().map_err(|_| AuthError::storage("lock poisoned"))?;
-        Ok(guard.values().any(|u| !u.disabled && u.roles.iter().any(|r| r.eq_ignore_ascii_case(role))))
+        Ok(guard.values().any(|u| u.roles.iter().any(|r| r.eq_ignore_ascii_case(role))))
     }
 
     async fn clear_totp(&self, user_id: &str) -> Result<(), AuthError> {
@@ -790,9 +791,10 @@ impl ApiTokenStore for MemoryAuthStore {
         {
             return Ok(None);
         }
-        if tok.revoked_at.is_none() {
-            tok.revoked_at = Some(revoked_at);
+        if tok.revoked_at.is_some() {
+            return Ok(None);
         }
+        tok.revoked_at = Some(revoked_at);
         Ok(Some(tok.clone()))
     }
 
@@ -880,5 +882,128 @@ mod tests {
         assert!(store.find_by_attribute("badge", "42").await.unwrap().is_some());
         store.create_user(u2).await.unwrap();
         assert!(store.find_by_attribute("badge", "42").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn trait_defaults_fail_closed_with_storage_error() {
+        struct MinimalStore;
+
+        #[async_trait]
+        impl UserStore for MinimalStore {
+            async fn find_by_id(&self, _: &str) -> Result<Option<UserRecord>, AuthError> {
+                Ok(None)
+            }
+            async fn find_by_username(&self, _: &str) -> Result<Option<UserRecord>, AuthError> {
+                Ok(None)
+            }
+            async fn find_by_external_sub(&self, _: &str, _: &str) -> Result<Option<UserRecord>, AuthError> {
+                Ok(None)
+            }
+            async fn find_by_attribute(&self, _: &str, _: &str) -> Result<Option<UserRecord>, AuthError> {
+                Ok(None)
+            }
+            async fn create_user(&self, _: UserRecord) -> Result<(), AuthError> {
+                Ok(())
+            }
+            async fn update_user(&self, _: UserRecord) -> Result<(), AuthError> {
+                Ok(())
+            }
+            async fn set_user_disabled(&self, _: &str, _: bool) -> Result<(), AuthError> {
+                Ok(())
+            }
+            async fn update_user_roles_groups_attrs(
+                &self,
+                _: &str,
+                _: BTreeSet<String>,
+                _: BTreeSet<String>,
+                _: BTreeMap<String, String>,
+            ) -> Result<(), AuthError> {
+                Ok(())
+            }
+            async fn sync_external_profile(
+                &self,
+                _: &str,
+                _: Option<String>,
+                _: Option<String>,
+                _: BTreeSet<String>,
+                _: &[String],
+                _: BTreeMap<String, String>,
+            ) -> Result<Option<UserRecord>, AuthError> {
+                Ok(None)
+            }
+            async fn update_password_hash(&self, _: &str, _: String) -> Result<(), AuthError> {
+                Ok(())
+            }
+            async fn record_login_failure(
+                &self,
+                _: &str,
+                _: i64,
+                _: u32,
+                _: i64,
+            ) -> Result<(u32, Option<i64>), AuthError> {
+                Ok((0, None))
+            }
+            async fn reset_login_failures(&self, _: &str) -> Result<(), AuthError> {
+                Ok(())
+            }
+            async fn set_totp_secret(&self, _: &str, _: String) -> Result<(), AuthError> {
+                Ok(())
+            }
+            async fn enable_totp(&self, _: &str, _: bool) -> Result<(), AuthError> {
+                Ok(())
+            }
+            async fn commit_totp_enrollment(
+                &self,
+                _: &str,
+                _: String,
+                _: Vec<String>,
+                _: i64,
+            ) -> Result<(), AuthError> {
+                Ok(())
+            }
+            async fn update_totp_last_step(&self, _: &str, _: i64) -> Result<bool, AuthError> {
+                Ok(false)
+            }
+            async fn replace_recovery_hashes(&self, _: &str, _: Vec<String>) -> Result<(), AuthError> {
+                Ok(())
+            }
+            async fn consume_recovery_hash(&self, _: &str, _: &str) -> Result<bool, AuthError> {
+                Ok(false)
+            }
+        }
+
+        #[async_trait]
+        impl SessionStore for MinimalStore {
+            async fn create_session(&self, _: SessionRecord) -> Result<(), AuthError> {
+                Ok(())
+            }
+            async fn find_by_token_hash(&self, _: &str) -> Result<Option<SessionRecord>, AuthError> {
+                Ok(None)
+            }
+            async fn touch_session(&self, _: &str, _: i64, _: i64) -> Result<bool, AuthError> {
+                Ok(false)
+            }
+            async fn revoke_session(&self, _: &str, _: i64) -> Result<bool, AuthError> {
+                Ok(false)
+            }
+            async fn revoke_active_user_session(&self, _: &str, _: &str, _: i64) -> Result<bool, AuthError> {
+                Ok(false)
+            }
+            async fn revoke_all_user_sessions(&self, _: &str, _: i64) -> Result<u64, AuthError> {
+                Ok(0)
+            }
+            async fn purge_expired(&self, _: i64) -> Result<u64, AuthError> {
+                Ok(0)
+            }
+        }
+
+        let s = MinimalStore;
+        assert!(matches!(
+            s.update_password_and_clear_must_change("u1", "h".into()).await,
+            Err(AuthError::Storage { .. })
+        ));
+        assert!(matches!(s.has_user_with_role("admin").await, Err(AuthError::Storage { .. })));
+        assert!(matches!(s.clear_totp("u1").await, Err(AuthError::Storage { .. })));
+        assert!(matches!(s.revoke_other_user_sessions("u1", "s1", 100).await, Err(AuthError::Storage { .. })));
     }
 }

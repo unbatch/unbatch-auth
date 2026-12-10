@@ -216,10 +216,25 @@ impl AuditEvent {
         self
     }
 
-    /// Sanitizes `self.details` in place, redacting values whose keys look like credentials
-    /// and stripping embedded URL userinfo passwords as defense-in-depth before persistence or SIEM emission.
+    /// Sanitizes `self.details`, `self.actor_attributes`, and `self.reason` in place,
+    /// redacting values whose keys look like credentials and stripping embedded URL userinfo
+    /// passwords as defense-in-depth before persistence or SIEM emission.
     pub fn sanitize_details(&mut self) {
         sanitize_audit_details(&mut self.details);
+        sanitize_audit_details(&mut self.actor_attributes);
+        if let Some(reason) = &mut self.reason {
+            if reason.contains("://") {
+                *reason = strip_url_password(reason);
+            }
+            if reason.len() > MAX_AUDIT_DETAIL_VAL_BYTES {
+                let mut end = MAX_AUDIT_DETAIL_VAL_BYTES;
+                while end > 0 && !reason.is_char_boundary(end) {
+                    end -= 1;
+                }
+                reason.truncate(end);
+                reason.push_str("...");
+            }
+        }
     }
 }
 
@@ -235,6 +250,7 @@ fn is_safe_audit_metadata_key(lower: &str) -> bool {
             | "totp_enabled"
             | "token_prefix"
             | "token_id"
+            | "token_name"
     )
 }
 
@@ -261,22 +277,32 @@ fn is_sensitive_audit_key(key: &str) -> bool {
 }
 
 fn strip_url_password(raw: &str) -> String {
-    let Some(scheme_end) = raw.find("://") else {
-        return raw.to_owned();
-    };
-    let after_scheme = &raw[scheme_end + 3..];
-    let authority_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..authority_end];
-    let Some(at_pos) = authority.rfind('@') else {
-        return raw.to_owned();
-    };
-    let userinfo = &authority[..at_pos];
-    let Some(colon_pos) = userinfo.find(':') else {
-        return raw.to_owned();
-    };
-    let user = &userinfo[..colon_pos];
-    let host_and_rest = &after_scheme[at_pos + 1..];
-    format!("{}{user}@{host_and_rest}", &raw[..scheme_end + 3])
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(scheme_pos) = rest.find("://") {
+        let prefix_end = scheme_pos + 3;
+        out.push_str(&rest[..prefix_end]);
+        let after_scheme = &rest[prefix_end..];
+        let authority_end = after_scheme
+            .find(|c: char| matches!(c, '/' | '?' | '#' | '"' | '\'' | '<' | '>' | ')') || c.is_whitespace())
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            if let Some(colon_pos) = userinfo.find(':') {
+                out.push_str(&userinfo[..colon_pos]);
+                out.push('@');
+                out.push_str(&authority[at_pos + 1..]);
+            } else {
+                out.push_str(authority);
+            }
+        } else {
+            out.push_str(authority);
+        }
+        rest = &after_scheme[authority_end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Redacts sensitive credential keys and strips embedded URL passwords from audit detail maps.
@@ -591,12 +617,31 @@ mod tests {
         let mut ev = AuditEvent::new(AuditEventType::AuthTokenCreated, AuditOutcome::Success)
             .with_detail("raw_token", "ubt_supersecret")
             .with_detail("token_prefix", "ubt_abcd1234")
+            .with_detail("token_name", "ci-deploy")
             .with_detail("password", "hunter2")
-            .with_detail("db_url", "postgres://app:secret_pw@pg.internal:5432/auth");
+            .with_detail("db_url", "postgres://app:secret_pw@pg.internal:5432/auth")
+            .with_detail(
+                "multi_urls",
+                "primary postgres://u1:p1@h1/db fallback ldaps://u2:p@ss@h2:636/dc=x contact ops:team@example.com",
+            )
+            .with_actor_attribute("api_key", "raw-secret-key")
+            .with_actor_attribute("iin", "900101300123")
+            .with_reason("upstream failed https://svc:topsecret@idp.example.com/token and https://a:b@b.example.com");
         ev.sanitize_details();
         assert_eq!(ev.details.get("raw_token").map(String::as_str), Some("[REDACTED]"));
         assert_eq!(ev.details.get("password").map(String::as_str), Some("[REDACTED]"));
         assert_eq!(ev.details.get("token_prefix").map(String::as_str), Some("ubt_abcd1234"));
+        assert_eq!(ev.details.get("token_name").map(String::as_str), Some("ci-deploy"));
         assert_eq!(ev.details.get("db_url").map(String::as_str), Some("postgres://app@pg.internal:5432/auth"));
+        assert_eq!(
+            ev.details.get("multi_urls").map(String::as_str),
+            Some("primary postgres://u1@h1/db fallback ldaps://u2@h2:636/dc=x contact ops:team@example.com")
+        );
+        assert_eq!(ev.actor_attributes.get("api_key").map(String::as_str), Some("[REDACTED]"));
+        assert_eq!(ev.actor_attributes.get("iin").map(String::as_str), Some("900101300123"));
+        assert_eq!(
+            ev.reason.as_deref(),
+            Some("upstream failed https://svc@idp.example.com/token and https://a@b.example.com")
+        );
     }
 }

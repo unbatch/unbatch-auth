@@ -110,9 +110,18 @@ impl SessionCache {
             entry.seq = seq;
             let value = entry.value.clone();
             inner.order.push_back((token_hash.to_owned(), seq));
+            Self::compact_order(&mut inner, self.capacity);
             return Some(value);
         }
         None
+    }
+
+    fn compact_order(inner: &mut CacheInner, capacity: usize) {
+        if inner.order.len() > capacity.saturating_mul(4) {
+            let mut compacted: Vec<(String, u64)> = inner.entries.iter().map(|(k, e)| (k.clone(), e.seq)).collect();
+            compacted.sort_unstable_by_key(|&(_, seq)| seq);
+            inner.order = compacted.into();
+        }
     }
 
     /// Inserts or refreshes a validated session in the cache, clamping TTL to the session's
@@ -152,10 +161,7 @@ impl SessionCache {
                 inner.entries.remove(&old_key);
             }
         }
-        if inner.order.len() > self.capacity.saturating_mul(4) {
-            let compacted: VecDeque<(String, u64)> = inner.entries.iter().map(|(k, e)| (k.clone(), e.seq)).collect();
-            inner.order = compacted;
-        }
+        Self::compact_order(&mut inner, self.capacity);
     }
 
     /// Evicts a single cached session by `token_hash` (SHA-256 hex).
@@ -223,5 +229,37 @@ mod tests {
 
         cache.invalidate_session_id("s3");
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn session_cache_compacts_order_in_get_preserving_lru_and_enforces_ttl() {
+        let cache = SessionCache::new(2, Duration::from_secs(30));
+        let (s1, p1) = sample_pair("u1", "s1", "h1");
+        let (s2, p2) = sample_pair("u2", "s2", "h2");
+        let (s3, p3) = sample_pair("u3", "s3", "h3");
+
+        cache.insert(s1, p1);
+        cache.insert(s2, p2);
+        // Repeatedly read h1 so order.len() exceeds capacity * 4 and triggers compaction inside get().
+        for _ in 0..20 {
+            assert!(cache.get("h1").is_some());
+        }
+        {
+            let inner = cache.inner.lock().unwrap();
+            assert!(inner.order.len() <= 8, "get() must compact order queue");
+        }
+        // Because h1 was touched most recently, inserting h3 MUST evict h2 (not h1) even after compaction!
+        cache.insert(s3, p3);
+        assert!(cache.get("h1").is_some(), "compaction must preserve LRU order");
+        assert!(cache.get("h2").is_none(), "h2 should be evicted as LRU");
+        assert!(cache.get("h3").is_some());
+
+        // Short TTL expiration.
+        let short = SessionCache::new(4, Duration::from_millis(20));
+        let (s4, p4) = sample_pair("u4", "s4", "h4");
+        short.insert(s4, p4);
+        assert!(short.get("h4").is_some());
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(short.get("h4").is_none());
     }
 }

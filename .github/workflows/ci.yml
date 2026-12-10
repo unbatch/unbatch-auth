@@ -47,7 +47,7 @@ jobs:
       - run: cargo clippy --locked -p unbatch-auth --no-default-features --features "totp,axum" --lib -- -D warnings
       - name: Clippy single-feature --lib permutations
         run: |
-          for feat in local oidc ldap kz kz-parse cef postgres axum; do
+          for feat in local oidc ldap kz kz-parse cef postgres axum api-tokens; do
             echo "==> clippy --no-default-features --features $feat --lib"
             cargo clippy --locked -p unbatch-auth --no-default-features --features "$feat" --lib -- -D warnings
           done

@@ -155,7 +155,7 @@ async fn totp_two_step_login_replay_rejection_and_recovery_code_single_use() {
 async fn wave2_h_core_1_6_7_lockout_reset_pending_enrollment_and_disabled_session_revocation() {
     use unbatch_auth::{AuthError, RequestContext};
 
-    let mut cfg = AuthConfig::default();
+    let mut cfg = AuthConfig::default().with_allow_totp_reenroll(true);
     cfg.rate_limit.max_failed_per_account = 3;
     cfg.rate_limit.lockout_secs = 600;
     let (svc, store, _audit) = AuthService::in_memory(cfg);

@@ -197,7 +197,88 @@ async fn live_postgres_store_roundtrip_and_atomic_challenge_consume() {
 
     // Durable audit sink insert roundtrip.
     let ev = AuditEvent::new(AuditEventType::AuthLoginOk, AuditOutcome::Success)
-        .with_actor(Some(uid), Some(username))
+        .with_actor(Some(uid.clone()), Some(username.clone()))
         .with_method(AuthMethod::Local);
     store.emit(ev).await.unwrap();
+
+    // has_user_with_role counts disabled users too (prevents unwanted re-bootstrap on restart).
+    let role_name = format!("role_{}", uuid::Uuid::new_v4().simple());
+    assert!(!store.has_user_with_role(&role_name).await.unwrap());
+    store
+        .update_user_roles_groups_attrs(&uid, BTreeSet::from([role_name.clone()]), BTreeSet::new(), BTreeMap::new())
+        .await
+        .unwrap();
+    store.set_user_disabled(&uid, true).await.unwrap();
+    assert!(store.has_user_with_role(&role_name).await.unwrap());
+    store.set_user_disabled(&uid, false).await.unwrap();
+
+    // Live LISTEN/NOTIFY cache invalidation (using SQL keyword channel name `"order"` to verify quoting)
+    // including `s:<session_id>`, `t:<token_hash>`, and `u:<user_id>`.
+    let cache = std::sync::Arc::new(unbatch_auth::SessionCache::new(32, std::time::Duration::from_secs(60)));
+    let listener = unbatch_auth::postgres::spawn_pg_cache_invalidation_listener(
+        &url,
+        false,
+        None,
+        "order",
+        std::sync::Arc::clone(&cache),
+    )
+    .unwrap();
+
+    // Wait briefly for LISTEN to become active, then insert cached sessions and broadcast invalidations.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let now = unbatch_auth::crypto::now_unix_secs();
+    let mk_cached = |u: &str, s: &str, h: &str| {
+        let p = Principal::new(u, u, u, AuthMethod::Local, vec![Amr::Pwd], s, now, now + 600);
+        let rec = SessionRecord::new(s, h, u, p.clone(), now, now + 600, now + 3600);
+        (rec, p)
+    };
+    let (cs1, cp1) = mk_cached(&uid, "live-sid-1", "live-hash-1");
+    let (cs2, cp2) = mk_cached(&uid, "live-sid-2", "live-hash-2");
+    let (cs3, cp3) = mk_cached(&uid, "live-sid-3", "live-hash-3");
+    cache.insert(cs1, cp1);
+    cache.insert(cs2, cp2);
+    cache.insert(cs3, cp3);
+
+    store.notify_invalidate_session("order", "live-sid-1").await.unwrap();
+    store.notify_invalidate_token("order", "live-hash-2").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while cache.get("live-hash-1").is_some() || cache.get("live-hash-2").is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("LISTEN/NOTIFY must evict session and token entries");
+    assert!(cache.get("live-hash-3").is_some());
+
+    store.notify_invalidate_user("order", &uid).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !cache.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("LISTEN/NOTIFY must evict all user sessions");
+    listener.abort();
+
+    // API token single-transition revocation (second revoke returns Ok(None)).
+    #[cfg(feature = "api-tokens")]
+    {
+        use unbatch_auth::{ApiTokenRecord, ApiTokenStore};
+
+        let tid = format!("tok-{}", uuid::Uuid::new_v4());
+        let rec = ApiTokenRecord::new(
+            tid.clone(),
+            uid.clone(),
+            "pg-tok",
+            "ubt_12345678",
+            format!("hash-{}", uuid::Uuid::new_v4()),
+            BTreeSet::from(["read".to_owned()]),
+            now,
+        );
+        store.create_api_token(rec).await.unwrap();
+        let first = store.revoke_api_token(&tid, Some(&uid), now + 1).await.unwrap();
+        assert!(first.is_some());
+        let second = store.revoke_api_token(&tid, Some(&uid), now + 2).await.unwrap();
+        assert!(second.is_none(), "second revoke_api_token must return Ok(None)");
+    }
 }

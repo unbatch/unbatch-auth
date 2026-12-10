@@ -108,6 +108,9 @@ const MAX_MFA_ATTEMPTS_PER_CHALLENGE: u32 = 5;
 const MAX_TOUCH_COALESCE_ENTRIES: usize = 10_000;
 #[cfg(feature = "oidc")]
 const SESSION_SECRET_DOMAIN_INFO: &[u8] = b"unbatch-auth:session-secret:v1";
+/// JS-safe / RFC 3339-safe far-future timestamp (`9999-12-31T23:59:59Z`) used for non-expiring API tokens.
+#[cfg(feature = "api-tokens")]
+const NON_EXPIRING_API_TOKEN_EXPIRES_AT: i64 = 253_402_300_799;
 
 /// Normalizes an HTTP mount prefix (`""`, `"/"`, `"//auth/"`, `"auth"`) to `""` (root mount) or `"/auth"`.
 #[cfg(any(feature = "axum", feature = "kz"))]
@@ -220,7 +223,7 @@ pub struct AuthConfig {
     /// Number of one-time recovery codes generated during TOTP enrollment (default `8`, range `1..=32`).
     pub totp_recovery_code_count: usize,
     /// Whether `begin_totp_enrollment` may start a replacement enrollment while TOTP is already enabled
-    /// (default `true`; set `false` to require explicit `disable_totp` before enrolling a new secret).
+    /// (default `false`; require explicit `disable_totp` before enrolling a new secret unless opted in).
     pub allow_totp_reenroll: bool,
     /// Whether confirming TOTP enrollment revokes the user's other active sessions (default `false`).
     pub revoke_other_sessions_on_totp_enroll: bool,
@@ -246,7 +249,7 @@ impl Default for AuthConfig {
             password_policy: providers::local::PasswordPolicy::default(),
             totp_issuer: "Unbatch".to_owned(),
             totp_recovery_code_count: 8,
-            allow_totp_reenroll: true,
+            allow_totp_reenroll: false,
             revoke_other_sessions_on_totp_enroll: false,
             ldap_fallback_to_local: true,
             require_durable_audit: false,
@@ -1302,9 +1305,9 @@ impl AuthService {
         let now = crypto::now_unix_secs();
         let interval = self.config.session.touch_interval_secs;
 
-        if let Some(cache) = &self.session_cache
+        if interval > 0
+            && let Some(cache) = &self.session_cache
             && let Some(mut cached) = cache.get(&token_hash)
-            && interval > 0
             && now.saturating_sub(cached.session.last_seen_at) < interval
         {
             cached.principal.expires_at = cached.session.effective_expires_at();
@@ -1380,22 +1383,58 @@ impl AuthService {
         // Always reflect the authoritative effective session expiry (min of idle and absolute),
         // even within `touch_interval_secs` when `principal_snapshot.expires_at` in storage may lag.
         session.principal_snapshot.expires_at = session.effective_expires_at();
-        if let Some(cache) = &self.session_cache {
+        if interval > 0
+            && let Some(cache) = &self.session_cache
+        {
             cache.insert(session.clone(), session.principal_snapshot.clone());
         }
         Ok(session.principal_snapshot)
     }
 
-    /// Revokes the session identified by `raw_token` and emits `AUTH_LOGOUT` (strictly once per session).
+    /// Revokes the session identified by `raw_token` locally and emits `AUTH_LOGOUT` (strictly once
+    /// per session). Performs zero OIDC discovery HTTP I/O and never decrypts `session_secret_enc`.
     #[tracing::instrument(skip_all)]
     pub async fn logout(&self, raw_token: &str, ctx: &RequestContext) -> Result<(), AuthError> {
-        let _ = self.logout_with_redirect(raw_token, None, ctx).await?;
+        let _ = self.logout_local_inner(raw_token, ctx).await?;
         Ok(())
     }
 
-    /// Revokes the session identified by `raw_token`, emits `AUTH_LOGOUT`, and when the session was
-    /// created via OIDC with a stored provider name (and optionally an AEAD-encrypted `id_token_hint`),
-    /// returns the IdP's RP-Initiated Logout URL if configured/discovered.
+    /// Strictly local session revocation helper. Returns `Ok(Some(session))` ONLY when the session
+    /// was active at `now` AND transitioned from unrevoked to revoked (`revoke_session == Ok(true)`).
+    async fn logout_local_inner(
+        &self,
+        raw_token: &str,
+        ctx: &RequestContext,
+    ) -> Result<Option<SessionRecord>, AuthError> {
+        let token_hash = sha256_hex(raw_token.as_bytes());
+        self.cache_invalidate_token_hash(&token_hash);
+
+        let Some(session) = self.sessions.find_by_token_hash(&token_hash).await? else {
+            return Ok(None);
+        };
+
+        let now = crypto::now_unix_secs();
+        let was_active = session.is_active_at(now);
+        if self.sessions.revoke_session(&session.session_id, now).await? {
+            self.clear_touch_coalesce(&session.session_id);
+            self.cache_invalidate_session_id(&session.session_id);
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthLogout, AuditOutcome::Success)
+                    .with_actor(Some(session.user_id.clone()), Some(session.principal_snapshot.username.clone()))
+                    .with_method(session.principal_snapshot.auth_method)
+                    .with_session_id(session.session_id.clone())
+                    .with_ip(ctx.ip_addr.clone()),
+            )
+            .await?;
+            return Ok(was_active.then_some(session));
+        }
+
+        Ok(None)
+    }
+
+    /// Revokes the session identified by `raw_token` locally FIRST, emits `AUTH_LOGOUT`, and ONLY
+    /// when an active session transitioned from unrevoked to revoked for an OIDC provider, decrypts
+    /// any stored `id_token_hint` and returns the IdP's RP-Initiated Logout URL if configured/discovered.
     ///
     /// Local session revocation always completes even if the OIDC IdP is unreachable or removed.
     #[tracing::instrument(skip_all)]
@@ -1405,10 +1444,7 @@ impl AuthService {
         post_logout_redirect_uri: Option<&str>,
         ctx: &RequestContext,
     ) -> Result<Option<String>, AuthError> {
-        let token_hash = sha256_hex(raw_token.as_bytes());
-        self.cache_invalidate_token_hash(&token_hash);
-
-        let Some(session) = self.sessions.find_by_token_hash(&token_hash).await? else {
+        let Some(session) = self.logout_local_inner(raw_token, ctx).await? else {
             return Ok(None);
         };
 
@@ -1455,23 +1491,9 @@ impl AuthService {
         };
         #[cfg(not(feature = "oidc"))]
         let oidc_logout_url = {
-            let _ = post_logout_redirect_uri;
+            let _ = (session, post_logout_redirect_uri);
             None
         };
-
-        let now = crypto::now_unix_secs();
-        if self.sessions.revoke_session(&session.session_id, now).await? {
-            self.clear_touch_coalesce(&session.session_id);
-            self.cache_invalidate_session_id(&session.session_id);
-            self.emit_audit(
-                AuditEvent::new(AuditEventType::AuthLogout, AuditOutcome::Success)
-                    .with_actor(Some(session.user_id), Some(session.principal_snapshot.username))
-                    .with_method(session.principal_snapshot.auth_method)
-                    .with_session_id(session.session_id)
-                    .with_ip(ctx.ip_addr.clone()),
-            )
-            .await?;
-        }
 
         Ok(oidc_logout_url)
     }
@@ -1579,10 +1601,11 @@ impl AuthService {
         if !current_revoked {
             return Err(AuthError::Unauthorized);
         }
+        self.clear_touch_coalesce(&principal.session_id);
+        self.cache_invalidate_session_id(&principal.session_id);
 
         self.users.update_password_and_clear_must_change(&user.id, new_hash).await?;
         let revoked_other = self.sessions.revoke_all_user_sessions(&user.id, now).await?;
-        self.clear_touch_coalesce(&principal.session_id);
         self.cache_invalidate_user(&user.id);
 
         let mut updated_user = user;
@@ -1682,7 +1705,7 @@ impl AuthService {
     }
 
     #[cfg(feature = "local")]
-    async fn login_local_inner(
+    pub(crate) async fn login_local_inner(
         &self,
         username: &str,
         password: SecretString,
@@ -1829,7 +1852,17 @@ impl AuthService {
     ) -> Result<IssuedSession, AuthError> {
         let now = crypto::now_unix_secs();
         self.check_ip_rate_limit(ctx, now)?;
+        self.login_ldap_or_local_inner(username, password, ctx, now).await
+    }
 
+    #[cfg(all(feature = "ldap", feature = "local"))]
+    pub(crate) async fn login_ldap_or_local_inner(
+        &self,
+        username: &str,
+        password: SecretString,
+        ctx: &RequestContext,
+        now: i64,
+    ) -> Result<IssuedSession, AuthError> {
         let providers = self.list_all_ldap_providers().await?;
         let fallback_allowed = self.config.ldap_fallback_to_local && self.local_enabled;
         if !providers.is_empty() {
@@ -2025,6 +2058,18 @@ impl AuthService {
             .await?;
             return Err(AuthError::AccountLocked { until_unix: until });
         }
+        if !self.config.allow_totp_reenroll && user.totp_enabled {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthMfaFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id), Some(user.username))
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("totp_already_enabled"),
+            )
+            .await?;
+            return Err(AuthError::Forbidden(
+                "TOTP MFA is already enabled; disable it before enrolling a new secret".into(),
+            ));
+        }
 
         let key = Self::totp_enroll_storage_key(&user.id);
         let Some((raw, attempt)) = self
@@ -2062,14 +2107,17 @@ impl AuthService {
         Ok((user, pending, step))
     }
 
-    /// Disables TOTP MFA for the authenticated interactive user after verifying a strong factor:
-    /// - Local password accounts (`password_hash.is_some()`): require the current `password`
-    ///   (and if `totp_or_recovery_code` is also supplied, verify it as well).
-    /// - External / passwordless accounts (OIDC, LDAP, KZ EDS): require either a valid current
-    ///   TOTP / recovery code OR (for LDAP accounts) a valid LDAP directory `password`.
+    /// Disables TOTP MFA for the authenticated interactive user after verifying strong factors:
+    /// - Local password accounts (`password_hash.is_some()`): require BOTH the current `password`
+    ///   AND a valid current TOTP or recovery code.
+    /// - LDAP accounts (`external_provider` `"ldap"` / `"ldap:<slug>"`): require BOTH a valid LDAP
+    ///   directory `password` AND a valid current TOTP or recovery code.
+    /// - Passwordless external accounts (OIDC, KZ EDS): require a valid current TOTP or recovery code.
     ///
-    /// Records failed attempts against the account lockout counter, clears TOTP secrets/recovery
-    /// hashes atomically, and emits `AUTH_MFA_DISABLED`. Rejects API tokens.
+    /// Missing required verification inputs return [`AuthError::Forbidden`] without incrementing
+    /// the account lockout counter; actually verified invalid passwords or codes increment
+    /// `failed_attempts` and enforce account lockout. Clears TOTP secrets/recovery hashes atomically
+    /// and emits `AUTH_MFA_DISABLED`. Rejects API tokens.
     #[cfg(feature = "totp")]
     #[tracing::instrument(skip_all, fields(user_id = %principal.user_id, session_id = %principal.session_id))]
     pub async fn disable_totp(
@@ -2100,6 +2148,7 @@ impl AuthService {
             return Err(AuthError::Forbidden("TOTP MFA is not enabled".into()));
         }
 
+        let password = password.filter(|p| !p.is_empty());
         let code_trimmed = totp_or_recovery_code.map(str::trim).filter(|s| !s.is_empty());
         let verify_code = |c: &str| -> Result<bool, AuthError> {
             let totp_ok = match user.totp_secret_enc.as_deref() {
@@ -2115,82 +2164,158 @@ impl AuthService {
             Ok(providers::totp::match_recovery_code_keyed(master_key, c, &user.recovery_hashes)?.is_some())
         };
 
-        let mut verified = false;
-        let mut fail_reason = "mfa_disable_verification_failed";
+        let is_ldap_account = user.password_hash.is_none()
+            && user.external_provider.as_deref().is_some_and(|p| p == "ldap" || p.starts_with("ldap:"));
 
         if let Some(stored_hash) = user.password_hash.clone() {
             #[cfg(feature = "local")]
             {
-                let Some(pw) = password else {
-                    return self
-                        .record_mfa_disable_failure(&user, principal, "missing_password_for_mfa_disable", now, ctx)
-                        .await;
+                let (Some(pw), Some(code)) = (password, code_trimmed) else {
+                    self.emit_audit(
+                        AuditEvent::new(AuditEventType::AuthMfaFail, AuditOutcome::Failure)
+                            .with_actor(Some(user.id), Some(user.username))
+                            .with_method(principal.auth_method)
+                            .with_session_id(principal.session_id.clone())
+                            .with_ip(ctx.ip_addr.clone())
+                            .with_reason("missing_verification_factor_for_mfa_disable"),
+                    )
+                    .await?;
+                    return Err(AuthError::Forbidden(
+                        "current password and TOTP or recovery code are required to disable MFA".into(),
+                    ));
                 };
-                let pw_ok = providers::local::verify_password(pw, stored_hash).await?;
-                if !pw_ok {
-                    fail_reason = "invalid_password_for_mfa_disable";
-                } else if let Some(c) = code_trimmed {
-                    if verify_code(c)? {
-                        verified = true;
-                    } else {
-                        fail_reason = "invalid_totp_code_for_mfa_disable";
-                    }
-                } else {
-                    verified = true;
+                if !providers::local::verify_password(pw, stored_hash).await? {
+                    return self
+                        .record_mfa_disable_failure(&user, principal, "invalid_password_for_mfa_disable", now, ctx)
+                        .await;
+                }
+                if !verify_code(code)? {
+                    return self
+                        .record_mfa_disable_failure(&user, principal, "invalid_totp_code_for_mfa_disable", now, ctx)
+                        .await;
                 }
             }
             #[cfg(not(feature = "local"))]
             {
                 let _ = (stored_hash, password);
-                if let Some(c) = code_trimmed {
-                    verified = verify_code(c)?;
-                    if !verified {
-                        fail_reason = "invalid_totp_code_for_mfa_disable";
-                    }
-                } else {
-                    fail_reason = "missing_mfa_code_for_mfa_disable";
+                let Some(code) = code_trimmed else {
+                    self.emit_audit(
+                        AuditEvent::new(AuditEventType::AuthMfaFail, AuditOutcome::Failure)
+                            .with_actor(Some(user.id), Some(user.username))
+                            .with_method(principal.auth_method)
+                            .with_session_id(principal.session_id.clone())
+                            .with_ip(ctx.ip_addr.clone())
+                            .with_reason("missing_mfa_code_for_mfa_disable"),
+                    )
+                    .await?;
+                    return Err(AuthError::Forbidden("TOTP or recovery code is required to disable MFA".into()));
+                };
+                if !verify_code(code)? {
+                    return self
+                        .record_mfa_disable_failure(&user, principal, "invalid_totp_code_for_mfa_disable", now, ctx)
+                        .await;
                 }
             }
-        } else if let Some(c) = code_trimmed {
-            verified = verify_code(c)?;
-            if !verified {
-                fail_reason = "invalid_totp_code_for_mfa_disable";
-            }
-        } else {
+        } else if is_ldap_account {
             #[cfg(feature = "ldap")]
-            if let Some(pw) = password
-                && let Some(ext_prov) = user.external_provider.as_deref()
-                && (ext_prov == "ldap" || ext_prov.starts_with("ldap:"))
             {
+                let (Some(pw), Some(code)) = (password, code_trimmed) else {
+                    self.emit_audit(
+                        AuditEvent::new(AuditEventType::AuthMfaFail, AuditOutcome::Failure)
+                            .with_actor(Some(user.id), Some(user.username))
+                            .with_method(principal.auth_method)
+                            .with_session_id(principal.session_id.clone())
+                            .with_ip(ctx.ip_addr.clone())
+                            .with_reason("missing_verification_factor_for_mfa_disable"),
+                    )
+                    .await?;
+                    return Err(AuthError::Forbidden(
+                        "current LDAP password and TOTP or recovery code are required to disable MFA".into(),
+                    ));
+                };
+                let ext_prov = user.external_provider.as_deref().unwrap_or("ldap");
                 let dir_name = ext_prov.strip_prefix("ldap:").unwrap_or("ldap");
-                if let Some(ldap) = self.resolve_ldap_provider(dir_name).await? {
-                    let ldap_user = user.username.strip_suffix(&format!("@{ext_prov}")).unwrap_or(&user.username);
-                    match ldap.authenticate_with_reason(ldap_user, &pw).await {
-                        Ok(id) if user.external_sub.as_deref() == Some(id.subject.as_str()) => {
-                            verified = true;
-                        }
-                        Ok(_) => {
-                            fail_reason = "ldap_subject_mismatch_for_mfa_disable";
-                        }
-                        Err(_) => {
-                            fail_reason = "invalid_ldap_password_for_mfa_disable";
+                let Some(ldap) = self.resolve_ldap_provider(dir_name).await? else {
+                    self.emit_audit(
+                        AuditEvent::new(AuditEventType::AuthMfaFail, AuditOutcome::Failure)
+                            .with_actor(Some(user.id), Some(user.username))
+                            .with_method(principal.auth_method)
+                            .with_session_id(principal.session_id.clone())
+                            .with_ip(ctx.ip_addr.clone())
+                            .with_reason("ldap_provider_unavailable_for_mfa_disable"),
+                    )
+                    .await?;
+                    return Err(AuthError::provider_unavailable("LDAP provider is unavailable for MFA disable"));
+                };
+                let ldap_user = Self::strip_ldap_collision_suffix(&user.username, ext_prov);
+                let auth_res = match ldap.authenticate_with_reason(ldap_user, &pw).await {
+                    Ok(id) => Ok(id),
+                    Err((AuthError::InvalidCredentials, ref reason, _))
+                        if ldap_user != user.username && reason == "ldap_user_not_found_or_ambiguous" =>
+                    {
+                        ldap.authenticate_with_reason(&user.username, &pw).await
+                    }
+                    Err(e) => Err(e),
+                };
+                match auth_res {
+                    Ok(id) => {
+                        if user.external_sub.as_deref() != Some(id.subject.as_str()) {
+                            return self
+                                .record_mfa_disable_failure(
+                                    &user,
+                                    principal,
+                                    "ldap_subject_mismatch_for_mfa_disable",
+                                    now,
+                                    ctx,
+                                )
+                                .await;
                         }
                     }
-                } else {
-                    fail_reason = "ldap_provider_unavailable_for_mfa_disable";
+                    Err((AuthError::ProviderUnavailable { message, source }, _, _)) => {
+                        return Err(AuthError::ProviderUnavailable { message, source });
+                    }
+                    Err(_) => {
+                        return self
+                            .record_mfa_disable_failure(
+                                &user,
+                                principal,
+                                "invalid_ldap_password_for_mfa_disable",
+                                now,
+                                ctx,
+                            )
+                            .await;
+                    }
                 }
-            } else {
-                fail_reason = "missing_verification_factor_for_mfa_disable";
+                if !verify_code(code)? {
+                    return self
+                        .record_mfa_disable_failure(&user, principal, "invalid_totp_code_for_mfa_disable", now, ctx)
+                        .await;
+                }
             }
             #[cfg(not(feature = "ldap"))]
             {
-                let _ = password;
-                fail_reason = "missing_mfa_code_for_mfa_disable";
+                let _ = (password, code_trimmed);
+                return Err(AuthError::config("LDAP feature is required to disable TOTP for an LDAP account"));
             }
-        }
-
-        if !verified {
-            return self.record_mfa_disable_failure(&user, principal, fail_reason, now, ctx).await;
+        } else {
+            let _ = password;
+            let Some(code) = code_trimmed else {
+                self.emit_audit(
+                    AuditEvent::new(AuditEventType::AuthMfaFail, AuditOutcome::Failure)
+                        .with_actor(Some(user.id), Some(user.username))
+                        .with_method(principal.auth_method)
+                        .with_session_id(principal.session_id.clone())
+                        .with_ip(ctx.ip_addr.clone())
+                        .with_reason("missing_mfa_code_for_mfa_disable"),
+                )
+                .await?;
+                return Err(AuthError::Forbidden("TOTP or recovery code is required to disable MFA".into()));
+            };
+            if !verify_code(code)? {
+                return self
+                    .record_mfa_disable_failure(&user, principal, "invalid_totp_code_for_mfa_disable", now, ctx)
+                    .await;
+            }
         }
 
         self.users.clear_totp(&user.id).await?;
@@ -2474,6 +2599,36 @@ impl AuthService {
         if name == "ldap" { "ldap".to_owned() } else { format!("ldap:{name}") }
     }
 
+    #[cfg(all(feature = "ldap", feature = "totp"))]
+    fn strip_ldap_collision_suffix<'a>(username: &'a str, ext_prov: &str) -> &'a str {
+        let exact_marker = format!("@{ext_prov}");
+        if let Some(base) = username.strip_suffix(&exact_marker)
+            && !base.is_empty()
+        {
+            return base;
+        }
+        let suffixed_marker = format!("@{ext_prov}_");
+        if let Some(pos) = username.rfind(&suffixed_marker) {
+            let base = &username[..pos];
+            let suffix = &username[pos + suffixed_marker.len()..];
+            if !base.is_empty() && suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return base;
+            }
+        }
+        username
+    }
+
+    #[cfg(all(feature = "ldap", feature = "axum"))]
+    pub(crate) async fn has_ldap_providers(&self) -> Result<bool, AuthError> {
+        if !self.ldap_providers.is_empty() {
+            return Ok(true);
+        }
+        if let Some(resolver) = &self.ldap_resolver {
+            return Ok(!resolver.list_ldap_providers().await?.is_empty());
+        }
+        Ok(false)
+    }
+
     /// LDAP / Active Directory authentication trying all statically registered and dynamically
     /// resolved directories in order, with automatic scoped local user sync.
     #[cfg(feature = "ldap")]
@@ -2486,6 +2641,17 @@ impl AuthService {
     ) -> Result<IssuedSession, AuthError> {
         let now = crypto::now_unix_secs();
         self.check_ip_rate_limit(ctx, now)?;
+        self.login_ldap_inner(username, password, ctx, now).await
+    }
+
+    #[cfg(feature = "ldap")]
+    pub(crate) async fn login_ldap_inner(
+        &self,
+        username: &str,
+        password: SecretString,
+        ctx: &RequestContext,
+        now: i64,
+    ) -> Result<IssuedSession, AuthError> {
         let providers = self.list_all_ldap_providers().await?;
         if providers.is_empty() {
             return Err(AuthError::config("LDAP provider is not configured"));
@@ -2514,13 +2680,29 @@ impl AuthService {
     ) -> Result<IssuedSession, AuthError> {
         let now = crypto::now_unix_secs();
         self.check_ip_rate_limit(ctx, now)?;
-        let provider = self
-            .resolve_ldap_provider(provider_name)
-            .await?
-            .ok_or_else(|| AuthError::Forbidden("unknown LDAP provider".into()))?;
-        self.login_ldap_with_provider(provider_name, &provider, username, &password, ctx, now, false)
+        match self.login_ldap_provider_if_exists(provider_name, username, password, ctx, now).await? {
+            Some(issued) => Ok(issued),
+            None => Err(AuthError::Forbidden("unknown LDAP provider".into())),
+        }
+    }
+
+    #[cfg(feature = "ldap")]
+    pub(crate) async fn login_ldap_provider_if_exists(
+        &self,
+        provider_name: &str,
+        username: &str,
+        password: SecretString,
+        ctx: &RequestContext,
+        now: i64,
+    ) -> Result<Option<IssuedSession>, AuthError> {
+        let Some(provider) = self.resolve_ldap_provider(provider_name).await? else {
+            return Ok(None);
+        };
+        let issued = self
+            .login_ldap_with_provider(provider_name, &provider, username, &password, ctx, now, false)
             .await
-            .map_err(|(err, _)| err)
+            .map_err(|(err, _)| err)?;
+        Ok(Some(issued))
     }
 
     /// Returns `Err((auth_error, can_fallback_to_local))` so multi-LDAP and `login_ldap_or_local`
@@ -2823,7 +3005,18 @@ impl AuthService {
     ) -> Result<(IssuedSession, Option<String>), AuthError> {
         let now = crypto::now_unix_secs();
         self.check_ip_rate_limit(ctx, now)?;
+        self.complete_oidc_callback_inner(provider_name, code, state, ctx, now).await
+    }
 
+    #[cfg(feature = "oidc")]
+    pub(crate) async fn complete_oidc_callback_inner(
+        &self,
+        provider_name: &str,
+        code: &str,
+        state: &str,
+        ctx: &RequestContext,
+        now: i64,
+    ) -> Result<(IssuedSession, Option<String>), AuthError> {
         let provider = self
             .resolve_oidc_provider(provider_name)
             .await?
@@ -3381,6 +3574,9 @@ impl AuthService {
         if user.disabled {
             return Err(AuthError::Unauthorized);
         }
+        if user.must_change_password {
+            return Err(AuthError::Forbidden("password change is required before creating API tokens".into()));
+        }
 
         let clean_name = name.trim();
         if clean_name.is_empty() || clean_name.chars().count() > 128 || clean_name.chars().any(char::is_control) {
@@ -3407,7 +3603,8 @@ impl AuthService {
 
         let raw_body = generate_opaque_token();
         let raw_token = SecretString::new(format!("{}{}", self.config.api_tokens.prefix, raw_body.expose()));
-        let token_prefix: String = raw_token.expose().chars().take(12).collect();
+        let body_preview: String = raw_body.expose().chars().take(8).collect();
+        let token_prefix = format!("{}{body_preview}", self.config.api_tokens.prefix);
         let token_hash = sha256_hex(raw_token.expose().as_bytes());
         let token_id = Uuid::new_v4().to_string();
 
@@ -3427,18 +3624,23 @@ impl AuthService {
         store.create_api_token(record).await?;
 
         let scopes_csv = clean_scopes.into_iter().collect::<Vec<_>>().join(",");
-        self.emit_audit(
-            AuditEvent::new(AuditEventType::AuthTokenCreated, AuditOutcome::Success)
-                .with_actor(Some(user.id), Some(user.username))
-                .with_method(principal.auth_method)
-                .with_session_id(principal.session_id.clone())
-                .with_ip(ctx.ip_addr.clone())
-                .with_detail("token_id", token_id)
-                .with_detail("token_prefix", token_prefix)
-                .with_detail("token_name", clean_name)
-                .with_detail("scopes", scopes_csv),
-        )
-        .await?;
+        if let Err(err) = self
+            .emit_audit(
+                AuditEvent::new(AuditEventType::AuthTokenCreated, AuditOutcome::Success)
+                    .with_actor(Some(user.id.clone()), Some(user.username))
+                    .with_method(principal.auth_method)
+                    .with_session_id(principal.session_id.clone())
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_detail("token_id", token_id.clone())
+                    .with_detail("token_prefix", token_prefix)
+                    .with_detail("token_name", clean_name)
+                    .with_detail("scopes", scopes_csv),
+            )
+            .await
+        {
+            let _ = store.revoke_api_token(&token_id, Some(&user.id), crypto::now_unix_secs()).await;
+            return Err(err);
+        }
 
         Ok(IssuedApiToken { token: raw_token, metadata })
     }
@@ -3480,7 +3682,7 @@ impl AuthService {
 
         Ok(Principal {
             user_id: user.id.clone(),
-            subject: user.id,
+            subject: user.external_sub.unwrap_or(user.id),
             username: user.username,
             display_name: user.display_name,
             email: user.email,
@@ -3494,7 +3696,7 @@ impl AuthService {
             amr_verified_at: BTreeMap::new(),
             session_id: format!("tok:{}", record.id),
             authenticated_at: record.created_at,
-            expires_at: record.expires_at.unwrap_or(i64::MAX),
+            expires_at: record.expires_at.unwrap_or(NON_EXPIRING_API_TOKEN_EXPIRES_AT),
         })
     }
 

@@ -143,8 +143,13 @@ impl LdapConfig {
 
     /// Validates transport security and URL syntax before establishing a connection.
     pub fn validate(&self) -> Result<(), AuthError> {
-        if self.name.trim().is_empty() {
-            return Err(AuthError::config("LDAP provider name cannot be empty"));
+        if self.name.is_empty() || self.name != self.name.trim() || self.name.chars().any(char::is_control) {
+            return Err(AuthError::config(
+                "LDAP provider name cannot be empty, contain control characters, or have leading/trailing whitespace",
+            ));
+        }
+        if self.name.eq_ignore_ascii_case("local") {
+            return Err(AuthError::config("LDAP provider name 'local' is reserved"));
         }
         let trimmed = self.url.trim();
         let lower = trimmed.to_ascii_lowercase();

@@ -15,10 +15,14 @@ Pragma: no-cache
 
 ## 1. Security Headers, Cookies, CSRF & Body Limits
 
-### Session Authentication
+### Session & API Token Authentication
 Authenticated endpoints accept a 256-bit opaque session token from either:
-1. `Authorization: Bearer <token>` (case-insensitive scheme per RFC 7235), or
+1. `Authorization: Bearer <token>` (case-insensitive scheme per RFC 7235 — also accepts scoped API tokens prefixed with `ApiTokenConfig::prefix`, default `ubt_`, when `feature = "api-tokens"` is enabled), or
 2. `Cookie: <session.cookie_name>=<token>` (default cookie name: `unbatch_sid`).
+
+Interactive account-management endpoints (`POST /password`, `POST /mfa/setup`, `POST /mfa/confirm`,
+`POST /mfa/disable`, `GET/POST /tokens`, `DELETE /tokens/{id}`, `POST /logout-all`) reject API tokens
+with `403 Forbidden` to prevent token self-escalation.
 
 ### Cookies Set by `unbatch-auth`
 
@@ -31,9 +35,11 @@ Authenticated endpoints accept a 256-bit opaque session token from either:
 
 ### CSRF Protection (`verify_csrf` / `csrf_middleware`)
 
-State-changing browser endpoints (`POST /login`, `POST /mfa/verify`, `POST /logout`, `POST /logout-all`,
-`POST /kz/ncalayer/challenge`, `POST /kz/ncalayer/verify`, `POST /kz/egov-qr/init`, `POST /kz/egov-qr/{id}/exchange`,
-and any host app route wrapped with `csrf_middleware`) enforce:
+State-changing browser endpoints (`POST /login`, `POST /password`, `POST /mfa/verify`,
+`POST /mfa/setup`, `POST /mfa/confirm`, `POST /mfa/disable`, `POST /tokens`, `DELETE /tokens/{id}`,
+`POST /logout`, `POST /logout-all`, `POST /kz/ncalayer/challenge`, `POST /kz/ncalayer/verify`,
+`POST /kz/egov-qr/init`, `POST /kz/egov-qr/{id}/exchange`, and any host app route wrapped with
+`csrf_middleware`) enforce:
 
 1. **Origin / Referer allowlist (fail-closed):**
    - Duplicate or non-UTF-8 `Origin` or `Referer` headers are unconditionally rejected (`403`).
@@ -81,6 +87,7 @@ All errors return `Content-Type: application/problem+json` with non-enumerating 
 | `401` | `urn:unbatch:auth:kz-eds-rejected` | `kz_eds_rejected` | — | KZ EDS signature, certificate, revocation, BIN policy, or account-binding rejection |
 | `403` | `urn:unbatch:auth:forbidden` | `forbidden` | — | CSRF check failed, disabled/unknown provider, or authorization policy denial |
 | `413` | `urn:unbatch:auth:payload-too-large` | `payload_too_large` | — | Request body exceeds per-route `DefaultBodyLimit` |
+| `422` | `urn:unbatch:auth:password-policy-violation` | `password_policy_violation` | — | New password violates `PasswordPolicy` or equals the current password |
 | `429` | `urn:unbatch:auth:rate-limited` | `rate_limited` | `retry_after_secs` + `Retry-After` header | Per-IP login or polling rate limit exceeded |
 | `500` | `urn:unbatch:auth:internal-error` | `internal_error` | — | Storage or configuration error |
 | `503` | `urn:unbatch:auth:provider-unavailable` | `provider_unavailable` | — | Upstream OIDC IdP, LDAP DC, or KZ EDS verifier backend unavailable |
@@ -97,6 +104,7 @@ Returns active authentication methods configured on the server. No auth or CSRF 
 {
   "local": true,
   "ldap": false,
+  "ldap_providers": [],
   "totp": true,
   "oidc": ["keycloak"],
   "kz_ncalayer": true,
@@ -115,7 +123,7 @@ Authenticates with username and password. Enforces CSRF and `16 KiB` body limit.
   "provider": "local"
 }
 ```
-  - `provider` is optional (`"local"` or `"ldap"`). When omitted and both `local` and `ldap` are enabled, uses `login_ldap_or_local` (trying LDAP first, falling back to local only on user-not-found when `ldap_fallback_to_local == true`).
+  - `provider` is optional (`"local"`, `"ldap"`, or a named LDAP directory slug from `ldap_providers`). Explicit `"local"` bypasses dynamic OIDC/LDAP resolvers for break-glass local login. When omitted and both `local` and `ldap` are enabled, uses `login_ldap_or_local` (trying LDAP directories in order, falling back to local only on user-not-found when `ldap_fallback_to_local == true`).
   - Field caps: `username <= 256` bytes, `password <= 4096` bytes.
 - **Response `200 OK`**: Sets `Set-Cookie: unbatch_sid=...` (revoking any prior cookie session) and returns the canonical `Principal` JSON:
 ```json
@@ -138,6 +146,19 @@ Authenticates with username and password. Enforces CSRF and `16 KiB` body limit.
 ```
 - **Response `202 Accepted`**: Returned with `ProblemDetails` (`code: "mfa_required"`, `challenge_token`) when the user has TOTP enabled.
 
+### `POST /auth/password` *(requires `local`)*
+Changes the authenticated interactive local user's password, clears `must_change_password`, revokes all existing sessions for the user, rotates the session cookie, and emits `AUTH_PASSWORD_CHANGED`. Rejects API tokens (`403`).
+
+- **Request JSON** (`deny_unknown_fields`):
+```json
+{
+  "current_password": "OldPassword!2026",
+  "new_password": "NewStrongPassword!2026"
+}
+```
+- **Response `200 OK`**: Sets a rotated `Set-Cookie: unbatch_sid=...` and returns updated `Principal` JSON.
+- **Errors**: `401` (`invalid_credentials` / `unauthorized`), `403` (`forbidden`), `422` (`password_policy_violation`), `429` (`rate_limited`).
+
 ### `POST /auth/mfa/verify` *(requires `totp`)*
 Completes 2-step MFA login using a 6-digit TOTP code or one-time recovery code. Enforces CSRF and `16 KiB` body limit.
 
@@ -151,6 +172,51 @@ Completes 2-step MFA login using a 6-digit TOTP code or one-time recovery code. 
   - `challenge_token` may be omitted if the browser holds the `HttpOnly` `unbatch_mfa_challenge` cookie set by an OIDC MFA redirect.
 - **Response `200 OK`**: Sets `Set-Cookie: unbatch_sid=...` (and clears `unbatch_mfa_challenge` if present) and returns `Principal` JSON with `amr` including `"otp"` or `"recovery_code"`.
 - **Errors**: `401` (`invalid_credentials` / `invalid_challenge`), `429` (`rate_limited`).
+
+### `POST /auth/mfa/setup` *(requires `totp`)*
+Starts a pending TOTP enrollment for the authenticated interactive user (stored in `ChallengeStore` without mutating `UserRecord` until confirmed). Enforces CSRF, IP rate limiting, and `allow_totp_reenroll` (default `false`). Rejects API tokens (`403`).
+
+- **Response `200 OK`**:
+```json
+{
+  "secret_base32": "JBSWY3DPEHPK3PXP...",
+  "otpauth_uri": "otpauth://totp/Unbatch:alice?secret=..."
+}
+```
+
+### `POST /auth/mfa/confirm` *(requires `totp`)*
+Confirms the pending TOTP enrollment with a live 6-digit code, atomically commits the encrypted secret and recovery hashes, optionally revokes other active sessions (`revoke_other_sessions_on_totp_enroll`), and reveals one-time recovery codes once. Rejects API tokens (`403`).
+
+- **Request JSON** (`deny_unknown_fields`): `{ "code": "123456" }`
+- **Response `200 OK`**: `{ "recovery_codes": ["ABCD-EFGH", "..."] }`
+
+### `POST /auth/mfa/disable` *(requires `totp`)*
+Disables and wipes TOTP MFA for the authenticated interactive user. Local and LDAP accounts require **both** current `password` and a valid TOTP or recovery `code`; passwordless external accounts (OIDC, KZ EDS) require a valid TOTP or recovery `code`. Rejects API tokens (`403`).
+
+- **Request JSON** (`deny_unknown_fields`): `{ "password": "...", "code": "123456" }`
+- **Response `204 No Content`**
+
+### `GET /auth/tokens` *(requires `api-tokens`)*
+Lists metadata (`ApiTokenSummary[]`, never raw secrets or hashes) for API tokens owned by the authenticated interactive user. Rejects API tokens (`403`).
+
+### `POST /auth/tokens` *(requires `api-tokens`)*
+Mints a new scoped API token for the authenticated interactive user (blocked if `must_change_password == true`; rejects API tokens). Stores only `SHA-256(raw_token)`.
+
+- **Request JSON** (`deny_unknown_fields`):
+```json
+{
+  "name": "ci-reader",
+  "scopes": ["read:reports"],
+  "expires_at": 1790000000
+}
+```
+- **Response `201 Created`**: `{ "token": "ubt_...", "metadata": { ... } }`
+
+### `DELETE /auth/tokens/{id}` *(requires `api-tokens`)*
+Revokes an active API token owned by the authenticated interactive user and emits `AUTH_TOKEN_REVOKED` strictly once on transition from active to revoked. Rejects API tokens (`403`).
+
+- **Response `200 OK`**: Updated `ApiTokenSummary` JSON (`is_active: false`).
+- **Response `404 Not Found`**: Token not found, not owned by caller, or already revoked.
 
 ### `GET /auth/me`
 Returns the live `Principal` for the current session (re-checking `!user.disabled` and refreshing mutable `roles`/`groups`/`attributes`). Missing credentials return `401` without emitting a SIEM alert (normal SPA bootstrap); forged/expired tokens emit `AUTH_ACCESS_DENIED`.
