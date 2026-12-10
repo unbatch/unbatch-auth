@@ -362,7 +362,7 @@ impl OpenNcaLayerHttpVerifier {
         // Fail-closed key usage: always derived strictly from the SignerInfo-bound X.509 certificate's
         // KeyUsage (`digitalSignature` / `nonRepudiation`) and ExtendedKeyUsage (`clientAuth`),
         // including universal GOST 2022 (`AuthAndSign`) certificates.
-        let key_usage: KzCertUsage = x509.key_usage;
+        let key_usage: KzCertUsage = x509.key_usage.into();
         if !key_usage.satisfies(policy) {
             return Err(AuthError::KzEdsRejected {
                 code: KzRejectCode::InvalidKeyUsage,
@@ -730,7 +730,7 @@ mod tests {
             is_ca: false,
             not_before: Some(1_700_000_000),
             not_after: Some(2_000_000_000),
-            key_usage: KzCertUsage::Auth,
+            key_usage: crate::providers::kz::cms_der::ParsedCertUsage::Auth,
         };
 
         let make_item = |id: &str, verdict: &str, rev: &str| OnclItemResult {

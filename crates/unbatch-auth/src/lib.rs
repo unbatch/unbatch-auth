@@ -42,6 +42,16 @@ pub mod providers;
 pub mod rate_limit;
 pub mod store;
 
+#[cfg(feature = "kz-parse")]
+pub(crate) mod kz_parse;
+
+#[doc(hidden)]
+#[cfg(feature = "kz-parse")]
+pub mod __kz_parse {
+    pub use crate::kz_parse::cms_der::*;
+    pub use crate::kz_parse::iin_bin::*;
+}
+
 #[cfg(any(feature = "oidc", feature = "ldap", feature = "cef", feature = "kz", feature = "postgres"))]
 pub(crate) mod tls;
 

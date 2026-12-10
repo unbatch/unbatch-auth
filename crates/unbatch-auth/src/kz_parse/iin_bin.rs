@@ -8,12 +8,15 @@
 /// # Examples
 ///
 /// ```
+/// # #[cfg(feature = "kz")]
+/// # {
 /// use unbatch_auth::providers::kz::iin_bin::{compute_iin_bin_check_digit, is_valid_iin};
 ///
 /// let check = compute_iin_bin_check_digit("90010130012").unwrap();
 /// let iin = format!("90010130012{check}");
 /// assert!(is_valid_iin(&iin));
 /// assert!(!is_valid_iin("000000000000"));
+/// # }
 /// ```
 #[must_use]
 pub fn validate_iin_bin(value: &str) -> bool {

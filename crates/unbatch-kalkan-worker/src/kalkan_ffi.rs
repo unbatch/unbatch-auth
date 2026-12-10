@@ -18,10 +18,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use libloading::{Library, Symbol};
 use subtle::ConstantTimeEq;
+use unbatch_auth::__kz_parse::{
+    KzParseError, X509CaRole, ber_to_der, civil_to_unix_secs, classify_x509_ca_role, decode_cms_base64,
+    inspect_cms_signed_data, parse_nca_subject_dn, validate_enveloped_xml_structure,
+};
 
 use crate::protocol::{KzCertUsage, KzKeyUsagePolicy, KzRejectCode, KzVerifiedCert, RevocationMode};
 
@@ -52,27 +54,13 @@ const KC_CERTPROP_EXT_KEY_USAGE: c_int = 0x0000_0816;
 const KC_CERTPROP_CERT_SN: c_int = 0x0000_0819;
 const KC_CERTPROP_SUBJECT_DN: c_int = 0x0000_081B;
 
-const XMLDSIG_NS: &str = "http://www.w3.org/2000/09/xmldsig#";
-const XMLDSIG_ENVELOPED_TRANSFORM: &str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
 const MAX_DECODED_INPUT_BYTES: usize = 2 * 1024 * 1024;
 const OUT_META_BUF_BYTES: usize = 65_536;
 const MAX_RETRY_META_BUF_BYTES: usize = 262_144;
 const OUT_DATA_BUF_CINT: c_int = 2 * 1024 * 1024;
 const OUT_META_BUF_CINT: c_int = 65_536;
 const CRL_RESCAN_INTERVAL: Duration = Duration::from_secs(5);
-const MAX_BER_DEPTH: usize = 32;
 const MAX_CA_FILE_BYTES: usize = 512 * 1024;
-
-// ASN.1 DER tags & OIDs for local CMS / X.509 inspection
-const TAG_BOOLEAN: u8 = 0x01;
-const TAG_INTEGER: u8 = 0x02;
-const TAG_OCTET_STRING: u8 = 0x04;
-const TAG_CONSTRUCTED_OCTET_STRING: u8 = 0x24;
-const TAG_OID: u8 = 0x06;
-const TAG_SEQUENCE: u8 = 0x30;
-const TAG_SET: u8 = 0x31;
-const OID_SIGNED_DATA: &str = "1.2.840.113549.1.7.2";
-const OID_BASIC_CONSTRAINTS: &str = "2.5.29.19";
 
 /// Process-global singleton guard: KalkanCrypt initializes global OpenSSL/XMLSec state,
 /// so at most one `KalkanEngine` may exist in a process at any time.
@@ -268,6 +256,15 @@ impl KalkanError {
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> Self {
         Self::LoadFailed { message: message.into(), source: Some(Box::new(source)) }
+    }
+}
+
+impl From<KzParseError> for KalkanError {
+    fn from(err: KzParseError) -> Self {
+        match err {
+            KzParseError::MalformedInput(reason) => Self::Rejected { code: KzRejectCode::MalformedInput, reason },
+            KzParseError::InvalidIinBin(reason) => Self::Rejected { code: KzRejectCode::InvalidIinBin, reason },
+        }
     }
 }
 
@@ -775,13 +772,13 @@ impl KalkanEngine {
 
         // Decode Base64 in Rust (handles line wraps & PEM cleanly) and canonicalize BER -> strict DER
         // BEFORE invoking C FFI.
-        let raw_cms = decode_b64_flexible(cms_base64).map_err(|msg| KalkanError::Rejected {
+        let raw_cms = decode_cms_base64(cms_base64).map_err(|e| KalkanError::Rejected {
             code: KzRejectCode::MalformedInput,
-            reason: format!("invalid cms_base64: {msg}"),
+            reason: format!("invalid cms_base64: {e}"),
         })?;
-        let expected_bytes = decode_b64_flexible(expected_payload_b64).map_err(|msg| KalkanError::Rejected {
+        let expected_bytes = decode_cms_base64(expected_payload_b64).map_err(|e| KalkanError::Rejected {
             code: KzRejectCode::MalformedInput,
-            reason: format!("invalid expected_payload_b64: {msg}"),
+            reason: format!("invalid expected_payload_b64: {e}"),
         })?;
 
         let cms_der = ber_to_der(&raw_cms)?;
@@ -1127,523 +1124,6 @@ impl Drop for KalkanEngine {
     }
 }
 
-// ── Minimal pure-Rust BER->DER, CMS & X.509 CA Inspector ────────────────────
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CmsInspection {
-    is_detached: bool,
-    signer_info_count: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum X509CaRole {
-    Root,
-    Intermediate,
-    EndEntity,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct DerTlv<'a> {
-    tag: u8,
-    raw: &'a [u8],
-    value: &'a [u8],
-    rest: &'a [u8],
-}
-
-fn read_der_tlv(input: &[u8]) -> Result<DerTlv<'_>, KalkanError> {
-    let malformed = |msg: &str| KalkanError::Rejected { code: KzRejectCode::MalformedInput, reason: msg.into() };
-    let &tag = input.first().ok_or_else(|| malformed("unexpected EOF reading DER tag"))?;
-    let &len_byte = input.get(1).ok_or_else(|| malformed("unexpected EOF reading DER length"))?;
-    if tag == 0x00 || (tag & 0x1F) == 0x1F {
-        return Err(malformed("unsupported or invalid DER tag"));
-    }
-    let (len, content_start) = if (len_byte & 0x80) == 0 {
-        (usize::from(len_byte), 2usize)
-    } else {
-        let num_octets = usize::from(len_byte & 0x7f);
-        if num_octets == 0 || num_octets > 4 {
-            return Err(malformed("invalid DER length octet count"));
-        }
-        let start = 2 + num_octets;
-        let len_bytes = input.get(2..start).ok_or_else(|| malformed("truncated DER length"))?;
-        if len_bytes[0] == 0 {
-            return Err(malformed("non-minimal DER length encoding"));
-        }
-        let mut len = 0usize;
-        for &b in len_bytes {
-            len = (len << 8) | usize::from(b);
-        }
-        if len < 0x80 {
-            return Err(malformed("non-minimal DER short length"));
-        }
-        (len, start)
-    };
-    let end = content_start.checked_add(len).ok_or_else(|| malformed("DER length overflow"))?;
-    if end > input.len() {
-        return Err(malformed("DER element exceeds buffer bounds"));
-    }
-    Ok(DerTlv { tag, raw: &input[..end], value: &input[content_start..end], rest: &input[end..] })
-}
-
-fn decode_oid(bytes: &[u8]) -> Result<String, KalkanError> {
-    let malformed = |msg: &str| KalkanError::Rejected { code: KzRejectCode::MalformedInput, reason: msg.into() };
-    let (&first, rest) = bytes.split_first().ok_or_else(|| malformed("empty ASN.1 OID"))?;
-    let (arc0, arc1) = if first < 40 {
-        (0u32, u32::from(first))
-    } else if first < 80 {
-        (1u32, u32::from(first - 40))
-    } else {
-        (2u32, u32::from(first - 80))
-    };
-    let mut out = format!("{arc0}.{arc1}");
-    let mut acc: u64 = 0;
-    let mut in_arc = false;
-    for &b in rest {
-        if !in_arc && b == 0x80 {
-            return Err(malformed("non-minimal OID subidentifier"));
-        }
-        in_arc = true;
-        acc = acc
-            .checked_shl(7)
-            .and_then(|v| v.checked_add(u64::from(b & 0x7f)))
-            .ok_or_else(|| malformed("OID subidentifier overflow"))?;
-        if (b & 0x80) == 0 {
-            out.push('.');
-            out.push_str(&acc.to_string());
-            acc = 0;
-            in_arc = false;
-        }
-    }
-    if in_arc {
-        return Err(malformed("truncated ASN.1 OID"));
-    }
-    Ok(out)
-}
-
-fn encode_der_tlv(tag: u8, value: &[u8], out: &mut Vec<u8>) -> Result<(), KalkanError> {
-    let malformed = |msg: &str| KalkanError::Rejected { code: KzRejectCode::MalformedInput, reason: msg.into() };
-    let len = value.len();
-    let header_len = if len < 0x80 {
-        2
-    } else if len <= 0xff {
-        3
-    } else if len <= 0xffff {
-        4
-    } else if len <= 0xff_ffff {
-        5
-    } else {
-        6
-    };
-    if out.len().saturating_add(header_len).saturating_add(len) > MAX_DECODED_INPUT_BYTES {
-        return Err(malformed("canonical DER output exceeds 2 MiB limit"));
-    }
-    out.push(tag);
-    if len < 0x80 {
-        out.push(u8::try_from(len).map_err(|_| malformed("DER length overflow"))?);
-    } else if len <= 0xff {
-        out.push(0x81);
-        out.push(u8::try_from(len).map_err(|_| malformed("DER length overflow"))?);
-    } else if len <= 0xffff {
-        let len16 = u16::try_from(len).map_err(|_| malformed("DER length overflow"))?;
-        out.push(0x82);
-        out.extend_from_slice(&len16.to_be_bytes());
-    } else if len <= 0xff_ffff {
-        let len32 = u32::try_from(len).map_err(|_| malformed("DER length overflow"))?;
-        let be = len32.to_be_bytes();
-        out.push(0x83);
-        out.extend_from_slice(&be[1..4]);
-    } else {
-        let len32 = u32::try_from(len).map_err(|_| malformed("DER element too large"))?;
-        out.push(0x84);
-        out.extend_from_slice(&len32.to_be_bytes());
-    }
-    out.extend_from_slice(value);
-    Ok(())
-}
-
-/// Strictly canonicalizes a single top-level BER/DER ASN.1 element into canonical DER iteratively
-/// (bounded depth <= 32, bounded size <= 2 MiB, zero recursion).
-pub(crate) fn ber_to_der(input: &[u8]) -> Result<Vec<u8>, KalkanError> {
-    let malformed = |msg: &str| KalkanError::Rejected { code: KzRejectCode::MalformedInput, reason: msg.into() };
-    if input.is_empty() || input.len() > MAX_DECODED_INPUT_BYTES {
-        return Err(malformed("ASN.1 input is empty or exceeds 2 MiB limit"));
-    }
-
-    enum FrameKind {
-        Constructed { tag: u8, definite_end: Option<usize> },
-        OctetString { definite_end: Option<usize> },
-    }
-    struct BerFrame {
-        kind: FrameKind,
-        buf: Vec<u8>,
-    }
-
-    let mut stack: Vec<BerFrame> = Vec::with_capacity(16);
-    let mut pos = 0usize;
-    let mut root_result: Option<Vec<u8>> = None;
-
-    loop {
-        while let Some(top) = stack.last() {
-            let finished = match top.kind {
-                FrameKind::Constructed { definite_end: Some(end), .. }
-                | FrameKind::OctetString { definite_end: Some(end) } => {
-                    if pos > end {
-                        return Err(malformed("ASN.1 child exceeds parent length"));
-                    }
-                    pos == end
-                }
-                FrameKind::Constructed { definite_end: None, .. } | FrameKind::OctetString { definite_end: None } => {
-                    if pos + 2 <= input.len() && input[pos] == 0x00 && input[pos + 1] == 0x00 {
-                        pos += 2;
-                        true
-                    } else if pos >= input.len() {
-                        return Err(malformed("unterminated indefinite-length ASN.1 element"));
-                    } else {
-                        false
-                    }
-                }
-            };
-            if !finished {
-                break;
-            }
-            let Some(frame) = stack.pop() else {
-                return Err(malformed("ASN.1 frame stack underflow"));
-            };
-            match frame.kind {
-                FrameKind::Constructed { tag, .. } => {
-                    if let Some(parent) = stack.last_mut() {
-                        encode_der_tlv(tag, &frame.buf, &mut parent.buf)?;
-                    } else {
-                        let mut root = Vec::with_capacity(frame.buf.len() + 6);
-                        encode_der_tlv(tag, &frame.buf, &mut root)?;
-                        root_result = Some(root);
-                    }
-                }
-                FrameKind::OctetString { .. } => match stack.last_mut() {
-                    Some(parent) if matches!(parent.kind, FrameKind::OctetString { .. }) => {
-                        if parent.buf.len().saturating_add(frame.buf.len()) > MAX_DECODED_INPUT_BYTES {
-                            return Err(malformed("constructed OCTET STRING exceeds 2 MiB limit"));
-                        }
-                        parent.buf.extend_from_slice(&frame.buf);
-                    }
-                    Some(parent) => encode_der_tlv(TAG_OCTET_STRING, &frame.buf, &mut parent.buf)?,
-                    None => {
-                        let mut root = Vec::with_capacity(frame.buf.len() + 6);
-                        encode_der_tlv(TAG_OCTET_STRING, &frame.buf, &mut root)?;
-                        root_result = Some(root);
-                    }
-                },
-            }
-        }
-
-        if let Some(root) = root_result {
-            if pos != input.len() {
-                return Err(malformed("trailing bytes after top-level ASN.1 element"));
-            }
-            return Ok(root);
-        }
-
-        let &tag = input.get(pos).ok_or_else(|| malformed("unexpected EOF reading ASN.1 tag"))?;
-        let &len_byte = input.get(pos + 1).ok_or_else(|| malformed("unexpected EOF reading ASN.1 length"))?;
-        if tag == 0x00 || (tag & 0x1F) == 0x1F {
-            return Err(malformed("unsupported or invalid ASN.1 tag"));
-        }
-        let is_constructed = (tag & 0x20) != 0;
-        let in_octet_parent = matches!(stack.last(), Some(BerFrame { kind: FrameKind::OctetString { .. }, .. }));
-        if in_octet_parent && tag != TAG_OCTET_STRING && tag != TAG_CONSTRUCTED_OCTET_STRING {
-            return Err(malformed("invalid child tag inside constructed OCTET STRING"));
-        }
-
-        let parent_limit = stack
-            .iter()
-            .rev()
-            .find_map(|f| match f.kind {
-                FrameKind::Constructed { definite_end, .. } | FrameKind::OctetString { definite_end } => definite_end,
-            })
-            .unwrap_or(input.len());
-
-        let (definite_end, content_start) = if len_byte == 0x80 {
-            if !is_constructed {
-                return Err(malformed("indefinite length forbidden on primitive ASN.1 tag"));
-            }
-            (None, pos + 2)
-        } else if (len_byte & 0x80) == 0 {
-            let len = usize::from(len_byte);
-            let start = pos + 2;
-            let end = start.checked_add(len).ok_or_else(|| malformed("ASN.1 length overflow"))?;
-            if end > parent_limit || end > input.len() {
-                return Err(malformed("ASN.1 length exceeds bounds"));
-            }
-            (Some(end), start)
-        } else {
-            let num_octets = usize::from(len_byte & 0x7f);
-            if num_octets == 0 || num_octets > 4 {
-                return Err(malformed("invalid ASN.1 long-form length octet count"));
-            }
-            let start = pos + 2 + num_octets;
-            let len_bytes = input.get(pos + 2..start).ok_or_else(|| malformed("truncated ASN.1 length"))?;
-            let mut len = 0usize;
-            for &b in len_bytes {
-                len = (len << 8) | usize::from(b);
-            }
-            if len > MAX_DECODED_INPUT_BYTES {
-                return Err(malformed("ASN.1 element exceeds 2 MiB limit"));
-            }
-            let end = start.checked_add(len).ok_or_else(|| malformed("ASN.1 length overflow"))?;
-            if end > parent_limit || end > input.len() {
-                return Err(malformed("ASN.1 length exceeds bounds"));
-            }
-            (Some(end), start)
-        };
-
-        pos = content_start;
-
-        if is_constructed {
-            if stack.len() >= MAX_BER_DEPTH {
-                return Err(malformed("ASN.1 nesting depth exceeds maximum limit"));
-            }
-            let kind = if tag == TAG_CONSTRUCTED_OCTET_STRING {
-                FrameKind::OctetString { definite_end }
-            } else {
-                FrameKind::Constructed { tag, definite_end }
-            };
-            stack.push(BerFrame { kind, buf: Vec::new() });
-        } else {
-            let end = definite_end.ok_or_else(|| malformed("primitive TLV missing definite length"))?;
-            let val = &input[pos..end];
-            pos = end;
-            match stack.last_mut() {
-                Some(parent) if matches!(parent.kind, FrameKind::OctetString { .. }) => {
-                    if parent.buf.len().saturating_add(val.len()) > MAX_DECODED_INPUT_BYTES {
-                        return Err(malformed("constructed OCTET STRING exceeds 2 MiB limit"));
-                    }
-                    parent.buf.extend_from_slice(val);
-                }
-                Some(parent) => encode_der_tlv(tag, val, &mut parent.buf)?,
-                None => {
-                    let mut root = Vec::with_capacity(val.len() + 6);
-                    encode_der_tlv(tag, val, &mut root)?;
-                    root_result = Some(root);
-                }
-            }
-        }
-    }
-}
-
-/// Inspects a canonical DER CMS `ContentInfo` (`SignedData`) to determine attached vs detached
-/// mode and enforce `signerInfos.len() == 1` BEFORE invoking `VerifyData`.
-fn inspect_cms_signed_data(der: &[u8]) -> Result<CmsInspection, KalkanError> {
-    let malformed = |msg: &str| KalkanError::Rejected { code: KzRejectCode::MalformedInput, reason: msg.into() };
-    let content_info = read_der_tlv(der)?;
-    if content_info.tag != TAG_SEQUENCE || !content_info.rest.is_empty() {
-        return Err(malformed("CMS ContentInfo must be a single DER SEQUENCE"));
-    }
-    let content_type = read_der_tlv(content_info.value)?;
-    if content_type.tag != TAG_OID || decode_oid(content_type.value)? != OID_SIGNED_DATA {
-        return Err(malformed("CMS ContentInfo is not SignedData (1.2.840.113549.1.7.2)"));
-    }
-    let content_wrapper = read_der_tlv(content_type.rest)?;
-    if content_wrapper.tag != 0xA0 || !content_wrapper.rest.is_empty() {
-        return Err(malformed("CMS SignedData missing [0] EXPLICIT content"));
-    }
-    let signed_data = read_der_tlv(content_wrapper.value)?;
-    if signed_data.tag != TAG_SEQUENCE || !signed_data.rest.is_empty() {
-        return Err(malformed("CMS SignedData body must be a DER SEQUENCE"));
-    }
-
-    // SignedData ::= SEQUENCE { version, digestAlgorithms, encapContentInfo, [0] certs?, [1] crls?, signerInfos }
-    let version = read_der_tlv(signed_data.value)?;
-    if version.tag != TAG_INTEGER {
-        return Err(malformed("CMS SignedData missing version INTEGER"));
-    }
-    let digest_algs = read_der_tlv(version.rest)?;
-    if digest_algs.tag != TAG_SET {
-        return Err(malformed("CMS SignedData missing digestAlgorithms SET"));
-    }
-    let encap = read_der_tlv(digest_algs.rest)?;
-    if encap.tag != TAG_SEQUENCE {
-        return Err(malformed("CMS SignedData missing encapContentInfo SEQUENCE"));
-    }
-    let econtent_type = read_der_tlv(encap.value)?;
-    if econtent_type.tag != TAG_OID {
-        return Err(malformed("CMS encapContentInfo missing eContentType OID"));
-    }
-    let is_detached = if econtent_type.rest.is_empty() {
-        true
-    } else {
-        let econtent_tag = read_der_tlv(econtent_type.rest)?;
-        if econtent_tag.tag != 0xA0 || !econtent_tag.rest.is_empty() {
-            return Err(malformed("CMS encapContentInfo has unexpected eContent tag"));
-        }
-        false
-    };
-
-    let mut cur = encap.rest;
-    // Skip optional [0] certificates and [1] crls
-    if !cur.is_empty() {
-        let next = read_der_tlv(cur)?;
-        if next.tag == 0xA0 {
-            cur = next.rest;
-        }
-    }
-    if !cur.is_empty() {
-        let next = read_der_tlv(cur)?;
-        if next.tag == 0xA1 {
-            cur = next.rest;
-        }
-    }
-    let signer_infos_set = read_der_tlv(cur)?;
-    if signer_infos_set.tag != TAG_SET || !signer_infos_set.rest.is_empty() {
-        return Err(malformed("CMS SignedData missing signerInfos SET"));
-    }
-    let mut signer_cur = signer_infos_set.value;
-    let mut signer_info_count = 0usize;
-    while !signer_cur.is_empty() {
-        let si = read_der_tlv(signer_cur)?;
-        if si.tag != TAG_SEQUENCE {
-            return Err(malformed("CMS SignerInfo entry must be a DER SEQUENCE"));
-        }
-        signer_info_count += 1;
-        signer_cur = si.rest;
-    }
-
-    Ok(CmsInspection { is_detached, signer_info_count })
-}
-
-/// Classifies an X.509 certificate (raw DER or PEM) as Root CA, Intermediate CA, or End-Entity
-/// by inspecting its ASN.1 `TBSCertificate` (`BasicConstraints.cA` and `issuer == subject`),
-/// NEVER by filename conventions.
-pub(crate) fn classify_x509_ca_role(raw_file: &[u8]) -> Result<X509CaRole, &'static str> {
-    let der_owned: Vec<u8>;
-    let der_bytes: &[u8] = if let Ok(text) = std::str::from_utf8(raw_file)
-        && text.contains("-----BEGIN CERTIFICATE-----")
-    {
-        let mut b64 = String::new();
-        let mut in_block = false;
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed == "-----BEGIN CERTIFICATE-----" {
-                in_block = true;
-                continue;
-            }
-            if trimmed == "-----END CERTIFICATE-----" {
-                break;
-            }
-            if in_block {
-                b64.push_str(trimmed);
-            }
-        }
-        if b64.is_empty() {
-            return Err("empty PEM certificate block");
-        }
-        der_owned = BASE64_STD.decode(b64.as_bytes()).map_err(|_| "invalid PEM base64")?;
-        &der_owned
-    } else {
-        raw_file
-    };
-
-    let cert = read_der_tlv(der_bytes).map_err(|_| "invalid outer certificate DER")?;
-    if cert.tag != TAG_SEQUENCE || !cert.rest.is_empty() {
-        return Err("certificate must be a single DER SEQUENCE");
-    }
-    let tbs = read_der_tlv(cert.value).map_err(|_| "invalid TBSCertificate")?;
-    if tbs.tag != TAG_SEQUENCE {
-        return Err("TBSCertificate must be a DER SEQUENCE");
-    }
-
-    let mut cur = tbs.value;
-    let first = read_der_tlv(cur).map_err(|_| "truncated TBSCertificate")?;
-    let mut is_v3 = false;
-    let serial = if first.tag == 0xA0 {
-        // Explicit version: INTEGER 2 means X.509 v3.
-        let ver = read_der_tlv(first.value).map_err(|_| "invalid X.509 version")?;
-        is_v3 = ver.tag == TAG_INTEGER && ver.value == [2];
-        read_der_tlv(first.rest).map_err(|_| "missing serialNumber")?
-    } else {
-        first
-    };
-    if serial.tag != TAG_INTEGER {
-        return Err("invalid serialNumber");
-    }
-    let sig_alg = read_der_tlv(serial.rest).map_err(|_| "missing signature algorithm")?;
-    let issuer = read_der_tlv(sig_alg.rest).map_err(|_| "missing issuer Name")?;
-    if issuer.tag != TAG_SEQUENCE {
-        return Err("issuer must be a DER SEQUENCE");
-    }
-    let validity = read_der_tlv(issuer.rest).map_err(|_| "missing validity")?;
-    let subject = read_der_tlv(validity.rest).map_err(|_| "missing subject Name")?;
-    if subject.tag != TAG_SEQUENCE {
-        return Err("subject must be a DER SEQUENCE");
-    }
-    let spki = read_der_tlv(subject.rest).map_err(|_| "missing subjectPublicKeyInfo")?;
-    cur = spki.rest;
-
-    let mut basic_constraints_ca: Option<bool> = None;
-    while !cur.is_empty() {
-        let field = read_der_tlv(cur).map_err(|_| "invalid trailing TBSCertificate field")?;
-        cur = field.rest;
-        if field.tag == 0xA3 {
-            let exts_seq = read_der_tlv(field.value).map_err(|_| "invalid extensions wrapper")?;
-            if exts_seq.tag != TAG_SEQUENCE {
-                return Err("extensions must be a DER SEQUENCE");
-            }
-            let mut ext_cur = exts_seq.value;
-            while !ext_cur.is_empty() {
-                let ext = read_der_tlv(ext_cur).map_err(|_| "invalid Extension")?;
-                ext_cur = ext.rest;
-                if ext.tag != TAG_SEQUENCE {
-                    continue;
-                }
-                let oid_tlv = read_der_tlv(ext.value).map_err(|_| "invalid Extension OID")?;
-                if oid_tlv.tag != TAG_OID {
-                    continue;
-                }
-                let Ok(oid) = decode_oid(oid_tlv.value) else {
-                    continue;
-                };
-                if oid == OID_BASIC_CONSTRAINTS {
-                    let mut after_oid = oid_tlv.rest;
-                    let next = read_der_tlv(after_oid).map_err(|_| "truncated BasicConstraints ext")?;
-                    let extn_val = if next.tag == TAG_BOOLEAN {
-                        after_oid = next.rest;
-                        read_der_tlv(after_oid).map_err(|_| "missing BasicConstraints extnValue")?
-                    } else {
-                        next
-                    };
-                    if extn_val.tag != TAG_OCTET_STRING {
-                        return Err("BasicConstraints extnValue must be OCTET STRING");
-                    }
-                    let bc_seq = read_der_tlv(extn_val.value).map_err(|_| "invalid BasicConstraints SEQUENCE")?;
-                    if bc_seq.tag != TAG_SEQUENCE {
-                        return Err("BasicConstraints must be SEQUENCE");
-                    }
-                    if bc_seq.value.is_empty() {
-                        basic_constraints_ca = Some(false);
-                    } else {
-                        let first_bc = read_der_tlv(bc_seq.value).map_err(|_| "invalid BasicConstraints field")?;
-                        if first_bc.tag == TAG_BOOLEAN {
-                            basic_constraints_ca = Some(first_bc.value.first().is_some_and(|&b| b != 0));
-                        } else {
-                            basic_constraints_ca = Some(false);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let is_self_signed = issuer.raw == subject.raw;
-    let is_ca = match basic_constraints_ca {
-        Some(ca) => ca,
-        // Legacy X.509 v1 root certificates have no extensions; only treat self-signed v1 as CA.
-        None => !is_v3 && is_self_signed,
-    };
-    if !is_ca {
-        return Ok(X509CaRole::EndEntity);
-    }
-    if is_self_signed { Ok(X509CaRole::Root) } else { Ok(X509CaRole::Intermediate) }
-}
-
 // ── Utilities ───────────────────────────────────────────────────────────────
 
 #[cfg(unix)]
@@ -1655,32 +1135,6 @@ fn path_to_cstring(path: &std::path::Path) -> Option<CString> {
 #[cfg(not(unix))]
 fn path_to_cstring(path: &std::path::Path) -> Option<CString> {
     CString::new(path.to_string_lossy().as_bytes()).ok()
-}
-
-fn decode_b64_flexible(input: &str) -> Result<Vec<u8>, &'static str> {
-    if input.len() > 3 * 1024 * 1024 {
-        return Err("base64 input exceeds 3 MiB limit");
-    }
-    let mut clean = String::with_capacity(input.len().min(3 * 1024 * 1024));
-    for line in input.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with("-----BEGIN ") || t.starts_with("-----END ") {
-            continue;
-        }
-        for ch in t.chars() {
-            if !ch.is_ascii_whitespace() {
-                clean.push(ch);
-            }
-        }
-    }
-    if clean.is_empty() {
-        return Err("empty base64 input");
-    }
-    let decoded = BASE64_STD.decode(clean.as_bytes()).map_err(|_| "invalid base64 encoding")?;
-    if decoded.is_empty() || decoded.len() > MAX_DECODED_INPUT_BYTES {
-        return Err("decoded bytes empty or exceed 2 MiB limit");
-    }
-    Ok(decoded)
 }
 
 fn extract_c_string_checked(buf: &[u8], reported_len: c_int) -> String {
@@ -1708,105 +1162,6 @@ fn check_verify_info_ok(out_info: &str) -> Result<(), KalkanError> {
             code: KzRejectCode::InvalidSignature,
             reason: format!("KalkanCrypt verification info reported failure: {}", out_info.trim()),
         });
-    }
-    Ok(())
-}
-
-fn is_allowed_xmldsig_transform(alg: &str) -> bool {
-    matches!(
-        alg,
-        XMLDSIG_ENVELOPED_TRANSFORM
-            | "http://www.w3.org/TR/2001/REC-xml-c14n-20010315"
-            | "http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments"
-            | "http://www.w3.org/2001/10/xml-exc-c14n#"
-            | "http://www.w3.org/2001/10/xml-exc-c14n#WithComments"
-            | "http://www.w3.org/2006/12/xml-c14n11"
-            | "http://www.w3.org/2006/12/xml-c14n11#WithComments"
-    )
-}
-
-fn node_has_id_attr(node: roxmltree::Node<'_, '_>, target_id: &str) -> bool {
-    node.attributes().any(|a| matches!(a.name(), "Id" | "ID" | "id") && a.value() == target_id)
-}
-
-fn exact_one<T>(mut iter: impl Iterator<Item = T>) -> Option<T> {
-    let first = iter.next()?;
-    if iter.next().is_some() { None } else { Some(first) }
-}
-
-/// Validates that `signed_xml` has NO DTD, exactly one `<ds:Signature>` as a direct child of
-/// the root element, a single `<ds:Reference>` covering the root (`URI=""` or unique `#<root-id>`),
-/// and strictly `enveloped-signature` (+ optional standard C14N) transforms (defends against XSW /
-/// Duplicate-ID / XPath-filter attacks).
-pub(crate) fn validate_enveloped_xml_structure(signed_xml: &str) -> Result<(), KalkanError> {
-    let malformed = |reason: &str| KalkanError::Rejected { code: KzRejectCode::MalformedInput, reason: reason.into() };
-    if signed_xml.trim().is_empty() || signed_xml.len() > MAX_DECODED_INPUT_BYTES {
-        return Err(malformed("signed_xml is empty or exceeds 2 MiB limit"));
-    }
-    let opts = roxmltree::ParsingOptions { allow_dtd: false, ..Default::default() };
-    let doc = roxmltree::Document::parse_with_options(signed_xml, opts)
-        .map_err(|e| malformed(&format!("invalid XML document: {e}")))?;
-
-    let root = doc.root_element();
-    let Some(sig) = exact_one(doc.descendants().filter(|n| {
-        n.is_element() && n.tag_name().namespace() == Some(XMLDSIG_NS) && n.tag_name().name() == "Signature"
-    })) else {
-        return Err(malformed("XML must contain exactly 1 XMLDSig <Signature> element"));
-    };
-    if sig.parent() != Some(root) {
-        return Err(malformed("XMLDSig <Signature> must be a direct child of the document root element"));
-    }
-
-    let Some(signed_info) = exact_one(sig.children().filter(|n| {
-        n.is_element() && n.tag_name().namespace() == Some(XMLDSIG_NS) && n.tag_name().name() == "SignedInfo"
-    })) else {
-        return Err(malformed("XMLDSig <Signature> must contain exactly 1 <SignedInfo>"));
-    };
-    let Some(reference) = exact_one(signed_info.children().filter(|n| {
-        n.is_element() && n.tag_name().namespace() == Some(XMLDSIG_NS) && n.tag_name().name() == "Reference"
-    })) else {
-        return Err(malformed("XMLDSig <SignedInfo> must contain exactly 1 <Reference> covering the root"));
-    };
-    // Absent `URI` attribute means externally-supplied context, NOT root enveloped document.
-    let Some(uri) = reference.attribute("URI") else {
-        return Err(malformed("XMLDSig <Reference> missing required URI attribute"));
-    };
-    if !uri.is_empty() {
-        let Some(target_id) = uri.strip_prefix('#').filter(|id| !id.is_empty()) else {
-            return Err(malformed("XMLDSig <Reference URI> does not cover the root document element"));
-        };
-        if !node_has_id_attr(root, target_id) {
-            return Err(malformed("XMLDSig <Reference URI> does not cover the root document element"));
-        }
-        if doc.descendants().any(|n| n.is_element() && n != root && node_has_id_attr(n, target_id)) {
-            return Err(malformed("XMLDSig duplicate element ID detected for <Reference URI>"));
-        }
-    }
-
-    let Some(transforms_elem) = exact_one(reference.children().filter(|n| {
-        n.is_element() && n.tag_name().namespace() == Some(XMLDSIG_NS) && n.tag_name().name() == "Transforms"
-    })) else {
-        return Err(malformed("XMLDSig <Reference> must contain exactly 1 <Transforms> element"));
-    };
-    let mut has_enveloped_transform = false;
-    for child in transforms_elem.children().filter(|n| n.is_element()) {
-        if child.tag_name().namespace() != Some(XMLDSIG_NS) || child.tag_name().name() != "Transform" {
-            return Err(malformed("XMLDSig <Transforms> contains unexpected child element"));
-        }
-        let Some(alg) = child.attribute("Algorithm") else {
-            return Err(malformed("XMLDSig <Transform> missing Algorithm attribute"));
-        };
-        if !is_allowed_xmldsig_transform(alg) {
-            return Err(malformed(
-                "XMLDSig <Transform> uses disallowed algorithm (only enveloped-signature and C14N are permitted)",
-            ));
-        }
-        if alg == XMLDSIG_ENVELOPED_TRANSFORM {
-            has_enveloped_transform = true;
-        }
-    }
-    if !has_enveloped_transform {
-        return Err(malformed("XMLDSig <Reference> missing enveloped-signature transform"));
     }
     Ok(())
 }
@@ -2142,40 +1497,6 @@ fn parse_tz_offset(tz: &str) -> Option<i64> {
     sign.checked_mul(hh * 3600 + mm * 60)
 }
 
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-            if is_leap { 29 } else { 28 }
-        }
-        _ => 0,
-    }
-}
-
-fn civil_to_unix_secs(year: i64, month: u32, day: u32, hour: i64, min: i64, sec: i64) -> Option<i64> {
-    if !(1970..=9999).contains(&year)
-        || !(1..=12).contains(&month)
-        || day == 0
-        || day > days_in_month(year, month)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&min)
-        || !(0..=60).contains(&sec)
-    {
-        return None;
-    }
-    let y = if month <= 2 { year.checked_sub(1)? } else { year };
-    let era = y.div_euclid(400);
-    let yoe = u64::try_from(y.rem_euclid(400)).ok()?;
-    let m = u64::from(month);
-    let d = u64::from(day);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era.checked_mul(146_097)?.checked_add(i64::try_from(doe).ok()?)?.checked_sub(719_468)?;
-    days.checked_mul(86_400)?.checked_add(hour.checked_mul(3600)?)?.checked_add(min.checked_mul(60)?)?.checked_add(sec)
-}
-
 pub(crate) fn classify_revocation_error(reason: &str) -> KzRejectCode {
     let lower = reason.to_lowercase();
     if lower.contains("revok") || lower.contains("отозв") || lower.contains("suspend") || lower.contains("приостанов")
@@ -2197,163 +1518,26 @@ pub(crate) fn classify_revocation_error(reason: &str) -> KzRejectCode {
 }
 
 fn parse_subject_dn_fields(dn: &str) -> (Option<String>, Option<String>, String, Option<String>, bool) {
-    let mut iin: Option<String> = None;
-    let mut bin: Option<String> = None;
-    let mut cn: Option<String> = None;
-    let mut given: Option<String> = None;
-    let mut org: Option<String> = None;
-    let mut iin_conflict = false;
-    let mut bin_conflict = false;
-
     let mut trimmed = dn.trim();
     // Explicitly strip OpenSSL/Kalkan `subject=` prefix safely without slicing mid-UTF-8 char!
     if trimmed.as_bytes().get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"subject=")) {
         trimmed = trimmed[8..].trim();
     }
-    let is_slash = trimmed.starts_with('/');
-    let sep = if is_slash { '/' } else { ',' };
-    for part in split_dn_quoted(trimmed, sep, !is_slash) {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        for ava in split_dn_quoted(part, '+', !is_slash) {
-            let Some((k, v)) = ava.trim().split_once('=') else {
-                continue;
-            };
-            let key = k.trim().to_ascii_uppercase();
-            let val = unescape_dn_val(v.trim());
-            let val = val.trim().to_owned();
-            if val.is_empty() {
-                continue;
-            }
-            match key.as_str() {
-                "SERIALNUMBER" | "2.5.4.5" => {
-                    if let Some(s) = val.strip_prefix("IIN").or_else(|| val.strip_prefix("iin")) {
-                        let candidate = s.trim().to_owned();
-                        if !candidate.is_empty() {
-                            match &iin {
-                                Some(prev) if prev != &candidate => iin_conflict = true,
-                                None if !iin_conflict => iin = Some(candidate),
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                "OU" | "2.5.4.11" => {
-                    if let Some(s) = val.strip_prefix("BIN").or_else(|| val.strip_prefix("bin")) {
-                        let candidate = s.trim().to_owned();
-                        if !candidate.is_empty() {
-                            match &bin {
-                                Some(prev) if prev != &candidate => bin_conflict = true,
-                                None if !bin_conflict => bin = Some(candidate),
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                "CN" | "2.5.4.3" => cn = Some(val),
-                "G" | "GIVENNAME" | "2.5.4.42" => given = Some(val),
-                "O" | "2.5.4.10" => org = Some(val),
-                _ => {}
-            }
-        }
-    }
-    let has_conflict = iin_conflict || bin_conflict;
-    if has_conflict {
-        iin = None;
-        bin = None;
-    }
-    let full_name = match (cn, given) {
-        (Some(c), Some(g)) if !c.contains(&g) => format!("{c} {g}"),
-        (Some(c), _) => c,
-        (None, Some(g)) => g,
-        (None, None) => String::new(),
-    };
-    (iin, bin, full_name, org, has_conflict)
-}
-
-fn split_dn_quoted(input: &str, sep: char, track_quotes: bool) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (idx, ch) in input.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '"' if track_quotes => in_quotes = !in_quotes,
-            c if c == sep && !in_quotes => {
-                parts.push(&input[start..idx]);
-                start = idx + sep.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    parts.push(&input[start..]);
-    parts
-}
-
-fn unescape_dn_val(raw: &str) -> String {
-    let s = if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') { &raw[1..raw.len() - 1] } else { raw };
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut hex_buf: Vec<u8> = Vec::new();
-    let mut i = 0usize;
-
-    let flush_hex = |hex_buf: &mut Vec<u8>, out: &mut String| {
-        if !hex_buf.is_empty() {
-            out.push_str(&String::from_utf8_lossy(hex_buf));
-            hex_buf.clear();
-        }
-    };
-
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            if i + 2 < bytes.len()
-                && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-            {
-                hex_buf.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-            flush_hex(&mut hex_buf, &mut out);
-            i += 1;
-            if i < bytes.len() {
-                let Some(ch) = s[i..].chars().next() else {
-                    break;
-                };
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        } else {
-            flush_hex(&mut hex_buf, &mut out);
-            let Some(ch) = s[i..].chars().next() else {
-                break;
-            };
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    flush_hex(&mut hex_buf, &mut out);
-    out
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    let parsed = parse_nca_subject_dn(trimmed);
+    let full_name = parsed.full_name();
+    (parsed.iin, parsed.bin, full_name, parsed.organization, parsed.has_conflicting_id)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::RefCell;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STD;
+    use unbatch_auth::__kz_parse::{
+        TAG_BOOLEAN, TAG_CONSTRUCTED_OCTET_STRING, TAG_INTEGER, TAG_OCTET_STRING, TAG_OID, TAG_SEQUENCE, TAG_SET,
+        encode_der_tlv,
+    };
 
     use super::*;
 

@@ -1,6 +1,11 @@
-pub(crate) mod cms_der;
+pub(crate) use crate::kz_parse::cms_der;
 pub mod egov_qr;
-pub mod iin_bin;
+/// Kazakhstan mod-11 IIN/BIN validation and NCA RK Subject DN parsing.
+pub mod iin_bin {
+    pub use crate::kz_parse::iin_bin::{
+        NcaSubjectDn, compute_iin_bin_check_digit, is_valid_bin, is_valid_iin, parse_nca_subject_dn, validate_iin_bin,
+    };
+}
 pub mod kalkan_ipc;
 pub mod ncalayer;
 pub mod ncanode;
