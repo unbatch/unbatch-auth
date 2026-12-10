@@ -2106,4 +2106,49 @@ pub(crate) mod test_der {
         assert!(parse_asn1_time(TAG_GENERALIZED_TIME, b"20250101000000.abcZ").is_none());
         assert!(parse_asn1_time(TAG_GENERALIZED_TIME, b"20250101000000.123Z").is_some());
     }
+
+    #[test]
+    fn inspect_cms_signed_data_agrees_with_full_parser_across_modes() {
+        let cert1 =
+            build_test_nca_cert(&[0x01], "900101300123", None, "SIGNER ONE", true, "250101000000Z", "300101000000Z");
+        let cert2 =
+            build_test_nca_cert(&[0x02], "900101300124", None, "SIGNER TWO", true, "250101000000Z", "300101000000Z");
+        let si1 = build_signer_info_issuer_serial(&[0x01]);
+        let si2 = build_signer_info_issuer_serial(&[0x02]);
+
+        let attached = build_test_cms(&cert1, &[0x01], Some(b"payload"));
+        let detached = build_test_cms(&cert1, &[0x01], None);
+        let multi_signer = build_test_cms_multi(&[&cert1, &cert2], &[&si1, &si2], Some(b"multi"));
+        let zero_signer = build_test_cms_multi(&[&cert1], &[], None);
+
+        // SignedData with optional [1] CRLs and no [0] certificates.
+        let mut sd_with_crl = Vec::new();
+        sd_with_crl.extend_from_slice(&der_tlv(TAG_INTEGER, &[0x01]));
+        sd_with_crl.extend_from_slice(&der_tlv(TAG_SET, &[]));
+        sd_with_crl.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113549, 1, 7, 1])));
+        sd_with_crl.extend_from_slice(&der_tlv(0xA1, &der_tlv(TAG_SEQUENCE, &[])));
+        sd_with_crl.extend_from_slice(&der_tlv(TAG_SET, &si1));
+        let mut ci_with_crl = der_oid(&[1, 2, 840, 113549, 1, 7, 2]);
+        ci_with_crl.extend_from_slice(&der_tlv(0xA0, &der_tlv(TAG_SEQUENCE, &sd_with_crl)));
+        let crl_only_detached = der_tlv(TAG_SEQUENCE, &ci_with_crl);
+
+        for (case, expected_detached, expected_signers) in [
+            (attached, false, 1usize),
+            (detached, true, 1usize),
+            (multi_signer, false, 2usize),
+            (zero_signer, true, 0usize),
+            (crl_only_detached, true, 1usize),
+        ] {
+            let (canonical, parsed) = canonicalize_and_parse_cms_signed_data(&case).unwrap();
+            let insp = inspect_cms_signed_data(&canonical).unwrap();
+            assert_eq!(insp.is_detached, expected_detached);
+            assert_eq!(insp.signer_info_count, expected_signers);
+            assert_eq!(insp.is_detached, parsed.encapsulated_content.is_none());
+            assert_eq!(insp.signer_info_count, parsed.signer_infos.len());
+        }
+
+        // Trailing bytes and non-SignedData OID must be rejected by lightweight inspector too.
+        assert!(inspect_cms_signed_data(&[0x30, 0x00]).is_err());
+        assert!(inspect_cms_signed_data(b"not-asn1").is_err());
+    }
 }

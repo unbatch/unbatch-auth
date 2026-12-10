@@ -6,7 +6,7 @@ Fuzzing targets (`libfuzzer-sys`) covering the pure-Rust ASN.1 BER/DER & CMS/X.5
 
 | Target | Source | Coverage & Invariants |
 |---|---|---|
-| `cms_der` | [`fuzz_targets/cms_der.rs`](fuzz_targets/cms_der.rs) | BER→DER canonicalization (idempotence), `SignedData` + X.509 parsing, `select_signer_cert` (non-CA & single-signer invariant), `classify_x509_ca_role`, Base64 CMS decode |
+| `cms_der` | [`fuzz_targets/cms_der.rs`](fuzz_targets/cms_der.rs) | BER→DER canonicalization (idempotence), `SignedData` + X.509 parsing, cross-parser agreement (`inspect_cms_signed_data` vs `canonicalize_and_parse_cms_signed_data`), `select_signer_cert` (non-CA & single-signer invariant), `classify_x509_ca_role`, Base64 CMS decode |
 | `xmldsig` | [`fuzz_targets/xmldsig.rs`](fuzz_targets/xmldsig.rs) | XMLDSig anti-XSW structural validation (`validate_enveloped_xml_structure`) and `extract_x509_from_xml` (unique non-CA end-entity invariant) |
 | `subject_dn_iin_bin` | [`fuzz_targets/subject_dn_iin_bin.rs`](fuzz_targets/subject_dn_iin_bin.rs) | `parse_nca_subject_dn` (conflicting-ID fail-closed invariant), mod-11 `is_valid_iin` / `is_valid_bin` / `compute_iin_bin_check_digit`, ASN.1 `UTCTime`/`GeneralizedTime` & civil-date conversion |
 | `cef_escape` | [`fuzz_targets/cef_escape.rs`](fuzz_targets/cef_escape.rs) | `escape_cef_header`, `escape_cef_ext`, `CefFormatter::format_cef`, `format_syslog_rfc5424` (zero raw `\r`/`\n` injection invariant across all fields & masking policies) |

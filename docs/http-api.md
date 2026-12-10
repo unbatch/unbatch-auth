@@ -181,7 +181,7 @@ Revokes **all** active sessions belonging to the authenticated user and clears t
 Starts an Authorization Code + PKCE `S256` flow for a registered `{provider}`.
 - Rate-limited per IP; unknown providers return `403 Forbidden`.
 - `redirect_to` is optional and accepted only if it passes `is_safe_relative_redirect` (single leading `/`, printable ASCII, no `//`, `/\`, or `\`).
-- **Response `307 Temporary Redirect`**: `Location` points to the IdP authorization URL and sets `Set-Cookie: unbatch_oidc_state=<SHA-256(provider:state)>; HttpOnly; SameSite=Lax; Path=<mount_prefix>`.
+- **Response `307 Temporary Redirect`**: `Location` points to the IdP authorization URL and sets host-only `Set-Cookie: unbatch_oidc_state=<SHA-256(provider:state)>; HttpOnly; SameSite=Lax; Path=<mount_prefix or />` (plus `Secure` when `cookie_secure = true`).
 
 ### `GET /auth/oidc/{provider}/callback?code=...&state=...`
 Handles the IdP redirect back to the application.

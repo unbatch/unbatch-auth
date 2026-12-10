@@ -84,7 +84,7 @@ export function signCmsWithNcaLayer(
     }, timeoutMs);
 
     ws.onerror = () => {
-      finish(() => reject(new Error("Could not connect to NCALayer on wss://127.0.0.1:13579")));
+      finish(() => reject(new Error(`Could not connect to NCALayer on ${wsUrl}`)));
     };
 
     ws.onclose = () => {
@@ -92,13 +92,18 @@ export function signCmsWithNcaLayer(
     };
 
     ws.onmessage = (event: MessageEvent<string>) => {
-      let msg: Record<string, unknown>;
+      let parsed: unknown;
       try {
-        msg = JSON.parse(event.data);
+        parsed = JSON.parse(event.data);
       } catch {
         finish(() => reject(new Error("Invalid JSON response from NCALayer")));
         return;
       }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        finish(() => reject(new Error("Invalid JSON response from NCALayer")));
+        return;
+      }
+      const msg = parsed as Record<string, unknown>;
 
       // First message on connect is NCALayer's version banner (`{ result: { version: "..." } }`).
       if (!requestSent) {
@@ -177,8 +182,8 @@ export async function loginWithNcaLayer(authBase = "/auth"): Promise<Principal> 
     }),
   });
   if (!verifyResp.ok) {
-    const problem = await verifyResp.json().catch(() => ({}));
-    throw new Error(problem.detail ?? `NCALayer verification failed (HTTP ${verifyResp.status})`);
+    const problem = (await verifyResp.json().catch(() => null)) as { detail?: string } | null;
+    throw new Error(problem?.detail ?? `NCALayer verification failed (HTTP ${verifyResp.status})`);
   }
   return verifyResp.json();
 }
@@ -250,85 +255,95 @@ export async function loginWithEgovQr(
   const pollIntervalMs = opts.pollIntervalMs ?? 2_000;
   const maxWaitMs = opts.maxWaitMs ?? 180_000;
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
 
   if (opts.signal) {
     if (opts.signal.aborted) controller.abort();
-    else opts.signal.addEventListener("abort", () => controller.abort(), { once: true });
+    else opts.signal.addEventListener("abort", onExternalAbort, { once: true });
   }
 
-  // 1. Initialize QR session (returns browser-bound `exchange_token`)
-  const initResp = await fetch(`${authBase}/kz/egov-qr/init`, {
-    method: "POST",
-    credentials: "include",
-    headers: { "X-Requested-With": "fetch" },
-    signal: controller.signal,
-  });
-  if (!initResp.ok) {
-    throw new Error(`Failed to initialize eGov QR session (HTTP ${initResp.status})`);
-  }
-  const session: EgovQrInitResponse = await initResp.json();
-  onQrReady(session.qr_uri, session.expires_at);
-
-  // 2. Poll status until verified, rejected, server-side expiry (401), local cap, or abort.
-  // Use a local wall-clock cap (not raw `session.expires_at * 1000` alone) so client clock skew
-  // ahead of the server cannot abort polling before the first request.
-  const startedAt = Date.now();
-  const serverRemainingMs = session.expires_at * 1000 - startedAt;
-  const effectiveWaitMs =
-    serverRemainingMs > 0 ? Math.min(serverRemainingMs + 5_000, maxWaitMs) : maxWaitMs;
-  const deadlineMs = startedAt + effectiveWaitMs;
-
-  while (Date.now() < deadlineMs) {
-    await sleep(pollIntervalMs, controller.signal);
-
-    const statusResp = await fetch(
-      `${authBase}/kz/egov-qr/${encodeURIComponent(session.session_id)}/status`,
-      {
-        method: "GET",
-        credentials: "include",
-        signal: controller.signal,
-      },
-    );
-    if (statusResp.status === 401) {
-      throw new Error("eGov QR session expired");
+  try {
+    // 1. Initialize QR session (returns browser-bound `exchange_token`)
+    const initResp = await fetch(`${authBase}/kz/egov-qr/init`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "X-Requested-With": "fetch" },
+      signal: controller.signal,
+    });
+    if (!initResp.ok) {
+      throw new Error(`Failed to initialize eGov QR session (HTTP ${initResp.status})`);
     }
-    if (statusResp.status === 429) {
-      const retryAfterSec = Number(statusResp.headers.get("Retry-After") ?? "2");
-      const backoffMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec * 1000 : pollIntervalMs;
-      await sleep(Math.min(backoffMs, Math.max(0, deadlineMs - Date.now())), controller.signal);
-      continue;
-    }
-    if (!statusResp.ok) {
-      throw new Error(`Status polling failed (HTTP ${statusResp.status})`);
-    }
-    const statusData: EgovQrStatusResponse = await statusResp.json();
+    const session: EgovQrInitResponse = await initResp.json();
+    onQrReady(session.qr_uri, session.expires_at);
 
-    if (statusData.status === "rejected") {
-      throw new Error("Signature verification rejected");
-    }
-    if (statusData.status === "verified") {
-      // 3. Atomically exchange browser-bound `exchange_token` for the session cookie
-      const exResp = await fetch(
-        `${authBase}/kz/egov-qr/${encodeURIComponent(session.session_id)}/exchange`,
+    // 2. Poll status until verified, rejected, server-side expiry (401), local cap, or abort.
+    // Use a local wall-clock cap (not raw `session.expires_at * 1000` alone) so client clock skew
+    // ahead of the server cannot abort polling before the first request.
+    const startedAt = Date.now();
+    const serverRemainingMs = session.expires_at * 1000 - startedAt;
+    const effectiveWaitMs =
+      serverRemainingMs > 0 ? Math.min(serverRemainingMs + 5_000, maxWaitMs) : maxWaitMs;
+    const deadlineMs = startedAt + effectiveWaitMs;
+    let nextDelayMs = pollIntervalMs;
+
+    while (Date.now() < deadlineMs) {
+      await sleep(Math.min(nextDelayMs, Math.max(0, deadlineMs - Date.now())), controller.signal);
+      nextDelayMs = pollIntervalMs;
+      if (Date.now() >= deadlineMs) {
+        break;
+      }
+
+      const statusResp = await fetch(
+        `${authBase}/kz/egov-qr/${encodeURIComponent(session.session_id)}/status`,
         {
-          method: "POST",
+          method: "GET",
           credentials: "include",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Requested-With": "fetch",
-          },
-          body: JSON.stringify({ exchange_token: session.exchange_token }),
           signal: controller.signal,
         },
       );
-      if (!exResp.ok) {
-        const problem = await exResp.json().catch(() => ({}));
-        throw new Error(problem.detail ?? `eGov QR exchange failed (HTTP ${exResp.status})`);
+      if (statusResp.status === 401) {
+        throw new Error("eGov QR session expired");
       }
-      return exResp.json();
-    }
-  }
+      if (statusResp.status === 429) {
+        const retryAfterSec = Number(statusResp.headers.get("Retry-After") ?? "2");
+        nextDelayMs =
+          Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec * 1000 : pollIntervalMs;
+        continue;
+      }
+      if (!statusResp.ok) {
+        throw new Error(`Status polling failed (HTTP ${statusResp.status})`);
+      }
+      const statusData: EgovQrStatusResponse = await statusResp.json();
 
-  throw new Error("eGov QR login timed out before scanning");
+      if (statusData.status === "rejected") {
+        throw new Error("Signature verification rejected");
+      }
+      if (statusData.status === "verified") {
+        // 3. Atomically exchange browser-bound `exchange_token` for the session cookie
+        const exResp = await fetch(
+          `${authBase}/kz/egov-qr/${encodeURIComponent(session.session_id)}/exchange`,
+          {
+            method: "POST",
+            credentials: "include",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Requested-With": "fetch",
+            },
+            body: JSON.stringify({ exchange_token: session.exchange_token }),
+            signal: controller.signal,
+          },
+        );
+        if (!exResp.ok) {
+          const problem = (await exResp.json().catch(() => null)) as { detail?: string } | null;
+          throw new Error(problem?.detail ?? `eGov QR exchange failed (HTTP ${exResp.status})`);
+        }
+        return exResp.json();
+      }
+    }
+
+    throw new Error("eGov QR login timed out before scanning");
+  } finally {
+    opts.signal?.removeEventListener("abort", onExternalAbort);
+  }
 }
 ```
