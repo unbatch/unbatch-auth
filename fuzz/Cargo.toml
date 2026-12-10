@@ -1,0 +1,41 @@
+[package]
+name = "unbatch-auth-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+unbatch-auth = { path = "../crates/unbatch-auth", default-features = false, features = ["cef", "kz-parse"] }
+
+[[bin]]
+name = "cms_der"
+path = "fuzz_targets/cms_der.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xmldsig"
+path = "fuzz_targets/xmldsig.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "subject_dn_iin_bin"
+path = "fuzz_targets/subject_dn_iin_bin.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cef_escape"
+path = "fuzz_targets/cef_escape.rs"
+test = false
+doc = false
+bench = false
