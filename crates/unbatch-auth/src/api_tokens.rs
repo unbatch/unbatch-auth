@@ -55,6 +55,10 @@ impl ApiTokenConfig {
         self
     }
 
+    /// Validates API token configuration invariants.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Config`] if `prefix`, `max_expiry_days`, or `touch_interval_secs` is out of range.
     pub fn validate(&self) -> Result<(), AuthError> {
         let p = self.prefix.as_str();
         if p.len() < 2 || p.len() > 16 || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {

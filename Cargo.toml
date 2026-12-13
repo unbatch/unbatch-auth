@@ -22,14 +22,14 @@ thiserror = "2"
 async-trait = "0.1"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 tracing = "0.1"
-base64 = "0.22"
+base64 = "0.23"
 hex = "0.4"
 zeroize = { version = "1", features = ["derive"] }
 subtle = "2"
-sha2 = "0.10"
-hmac = "0.12"
-hkdf = "0.12"
-chacha20poly1305 = "0.10"
+sha2 = "0.11"
+hmac = "0.13"
+hkdf = "0.13"
+chacha20poly1305 = "0.11"
 rand = "0.8"
 uuid = { version = "1", features = ["v4"] }
 roxmltree = "0.21"
@@ -42,6 +42,7 @@ debug = "line-tables-only"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unfulfilled_lint_expectations = "deny"
+missing_debug_implementations = "warn"
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "warn"
@@ -50,11 +51,17 @@ invalid_codeblock_attributes = "warn"
 bare_urls = "warn"
 
 [workspace.lints.clippy]
-all = { level = "warn", priority = -1 }
+all = { level = "warn", priority = -2 }
+pedantic = { level = "warn", priority = -2 }
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
-undocumented_unsafe_blocks = "warn"
+undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "warn"
 ptr_as_ptr = "warn"
 borrow_as_ptr = "warn"

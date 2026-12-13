@@ -20,11 +20,11 @@ const MAX_ONCL_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// Configuration for [`OpenNcaLayerHttpVerifier`], a pure-Rust HTTP adapter to
 /// `oncl-server` from [OpenNCALayer](https://github.com/arynyklas/OpenNCALayer).
 ///
-/// Compared to `KalkanWorkerVerifier` (`libkalkancryptwr-64.so`), OpenNCALayer is:
+/// Compared to `KalkanWorkerVerifier` (`libkalkancryptwr-64.so`), `OpenNCALayer` is:
 /// - 100% pure Rust, Apache-2.0 licensed, zero proprietary `.so` / C FFI dependencies.
 /// - Cross-platform (Linux, Windows, macOS).
-/// - Note: OpenNCALayer is an independent project and is NOT a certified СКЗИ in Kazakhstan;
-///   use `KalkanWorkerVerifier` when B2G regulations explicitly mandate certified KalkanCrypt.
+/// - Note: `OpenNCALayer` is an independent project and is NOT a certified СКЗИ in Kazakhstan;
+///   use `KalkanWorkerVerifier` when B2G regulations explicitly mandate certified `KalkanCrypt`.
 #[non_exhaustive]
 #[derive(Clone)]
 pub struct OpenNcaLayerConfig {
@@ -39,7 +39,7 @@ pub struct OpenNcaLayerConfig {
     pub extra_ca_pem: Option<String>,
     /// Request timeout in seconds (default 5s).
     pub timeout_secs: u64,
-    /// Optional XML verification profile (`"xml_kalkan"` by default; `"xml"` for standard XMLDSig).
+    /// Optional XML verification profile (`"xml_kalkan"` by default; `"xml"` for standard `XMLDSig`).
     pub xml_profile: String,
     /// Permit non-loopback plain `http://` connections (default `false`; loopback `127.0.0.1`/`::1`/`localhost` is always permitted).
     pub allow_insecure_http: bool,
@@ -168,6 +168,10 @@ impl fmt::Debug for OpenNcaLayerHttpVerifier {
 }
 
 impl OpenNcaLayerHttpVerifier {
+    /// Creates a new `OpenNCALayer` (`oncl-server`) HTTP verifier after validating `config`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Config`] if `base_url`, `bearer_token`, or optional custom CA PEM is invalid.
     pub fn new(config: OpenNcaLayerConfig) -> Result<Self, AuthError> {
         let base_url = validate_backend_base_url(&config.base_url, config.allow_insecure_http, "OpenNCALayer")?;
         if config.bearer_token.is_empty() {
@@ -246,8 +250,11 @@ impl OpenNcaLayerHttpVerifier {
         parse_oncl_final_response(&raw_bytes)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates full oncl-server verification response and certificate policy"
+    )]
     fn evaluate_response(
-        &self,
         resp: OnclFinalResponse,
         verified_payload: Vec<u8>,
         x509: &ParsedX509Cert,
@@ -255,8 +262,7 @@ impl OpenNcaLayerHttpVerifier {
         require_revocation: bool,
     ) -> Result<KzVerifiedCert, AuthError> {
         if resp.status != "completed" {
-            let reason =
-                resp.error.map(|e| e.describe()).unwrap_or_else(|| "oncl-server operation did not complete".into());
+            let reason = resp.error.map_or_else(|| "oncl-server operation did not complete".into(), |e| e.describe());
             return Err(AuthError::KzEdsRejected { code: KzRejectCode::InvalidSignature, reason });
         }
 
@@ -470,7 +476,7 @@ impl OpenNcaLayerHttpVerifier {
         // For attached CMS, pass the ACTUAL encapsulated bytes extracted from the canonicalized CMS;
         // for detached CMS, oncl-server verified the signature directly over `expected_payload`.
         let verified_payload = parsed_cms.encapsulated_content.unwrap_or_else(|| expected_payload.to_vec());
-        self.evaluate_response(resp, verified_payload, signer_cert, policy, require_revocation)
+        Self::evaluate_response(resp, verified_payload, signer_cert, policy, require_revocation)
     }
 
     async fn verify_xml_inner(
@@ -507,7 +513,7 @@ impl OpenNcaLayerHttpVerifier {
         let xml_bytes = signed_xml.as_bytes();
         let resp = self.send_multipart_operation(&metadata_json, &[("document", "signed.xml", xml_bytes)]).await?;
 
-        self.evaluate_response(resp, xml_bytes.to_vec(), &parsed_cert, policy, require_revocation)
+        Self::evaluate_response(resp, xml_bytes.to_vec(), &parsed_cert, policy, require_revocation)
     }
 }
 
@@ -676,6 +682,7 @@ fn classify_oncl_rejection(signer: Option<&OnclSignerChecks>) -> KzRejectCode {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "unit test assertions")]
 mod tests {
     use super::*;
 
@@ -716,7 +723,7 @@ mod tests {
     #[test]
     fn evaluate_response_rejects_wrong_item_id_duplicate_verify_and_respects_revocation_flag() {
         let cfg = OpenNcaLayerConfig::new("http://127.0.0.1:13579", SecretString::new("tok"));
-        let verifier = OpenNcaLayerHttpVerifier::new(cfg).unwrap();
+        let _verifier = OpenNcaLayerHttpVerifier::new(cfg).unwrap();
         let x509 = ParsedX509Cert {
             serial_hex: "aa11".into(),
             issuer_der: vec![],
@@ -756,7 +763,7 @@ mod tests {
             error: None,
         };
         assert!(matches!(
-            verifier.evaluate_response(wrong_id, vec![1], &x509, KzKeyUsagePolicy::AuthOnly, true),
+            OpenNcaLayerHttpVerifier::evaluate_response(wrong_id, vec![1], &x509, KzKeyUsagePolicy::AuthOnly, true),
             Err(AuthError::ProviderUnavailable { .. })
         ));
 
@@ -768,7 +775,7 @@ mod tests {
             error: None,
         };
         assert!(matches!(
-            verifier.evaluate_response(dup_items, vec![1], &x509, KzKeyUsagePolicy::AuthOnly, true),
+            OpenNcaLayerHttpVerifier::evaluate_response(dup_items, vec![1], &x509, KzKeyUsagePolicy::AuthOnly, true),
             Err(AuthError::ProviderUnavailable { .. })
         ));
 
@@ -780,7 +787,13 @@ mod tests {
             error: None,
         };
         assert!(matches!(
-            verifier.evaluate_response(unavailable_rev, vec![1], &x509, KzKeyUsagePolicy::AuthOnly, true),
+            OpenNcaLayerHttpVerifier::evaluate_response(
+                unavailable_rev,
+                vec![1],
+                &x509,
+                KzKeyUsagePolicy::AuthOnly,
+                true
+            ),
             Err(AuthError::KzEdsRejected { code: KzRejectCode::RevocationCheckFailed, .. })
         ));
 
@@ -791,8 +804,14 @@ mod tests {
             results: vec![make_item("verify", "Indeterminate", "Unavailable")],
             error: None,
         };
-        let cert =
-            verifier.evaluate_response(unavailable_ok, vec![1], &x509, KzKeyUsagePolicy::AuthOnly, false).unwrap();
+        let cert = OpenNcaLayerHttpVerifier::evaluate_response(
+            unavailable_ok,
+            vec![1],
+            &x509,
+            KzKeyUsagePolicy::AuthOnly,
+            false,
+        )
+        .unwrap();
         assert!(!cert.revocation_checked);
     }
 }

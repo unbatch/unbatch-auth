@@ -28,7 +28,7 @@ fn collect_ca_pem_sources(extra_ca_pem: Option<&str>) -> Result<Vec<(&'static st
     Ok(sources)
 }
 
-/// Builds a `rustls::ClientConfig` with WebPKI root certificates plus optional custom CAs.
+/// Builds a `rustls::ClientConfig` with `WebPKI` root certificates plus optional custom CAs.
 #[cfg(any(feature = "ldap", feature = "cef", feature = "postgres"))]
 pub(crate) fn build_rustls_client_config(extra_ca_pem: Option<&str>) -> Result<rustls::ClientConfig, AuthError> {
     use rustls_pki_types::CertificateDer;

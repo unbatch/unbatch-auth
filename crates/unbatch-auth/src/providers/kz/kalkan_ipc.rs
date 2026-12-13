@@ -153,6 +153,9 @@ impl KalkanWorkerVerifier {
     }
 
     /// Queries the worker's lock-free health endpoint (`library_loaded`, `crl_loaded`).
+    ///
+    /// # Errors
+    /// Returns [`AuthError::ProviderUnavailable`] if the worker is unreachable, times out, or reports an error.
     pub async fn health(&self) -> Result<KalkanWorkerHealth, AuthError> {
         match self.call_worker(&KalkanWorkerRequest::Health { v: KALKAN_IPC_PROTOCOL_VERSION }).await? {
             KalkanWorkerResponse::Healthy { library_loaded, crl_loaded, .. } => {
@@ -260,11 +263,14 @@ impl KalkanWorkerVerifier {
     }
 
     #[cfg(not(unix))]
-    async fn call_worker(&self, req: &KalkanWorkerRequest) -> Result<KalkanWorkerResponse, AuthError> {
-        let _ = (&self.semaphore, Self::encode_frame(req)?);
-        Err(AuthError::provider_unavailable(
+    fn call_worker(&self, req: &KalkanWorkerRequest) -> std::future::Ready<Result<KalkanWorkerResponse, AuthError>> {
+        let _ = &self.semaphore;
+        if let Err(err) = Self::encode_frame(req) {
+            return std::future::ready(Err(err));
+        }
+        std::future::ready(Err(AuthError::provider_unavailable(
             "KalkanWorkerVerifier requires Unix Domain Sockets (Linux/macOS); on Windows use OpenNcaLayerHttpVerifier or NcaNodeVerifier",
-        ))
+        )))
     }
 
     fn unwrap_verify_response(resp: KalkanWorkerResponse) -> Result<KzVerifiedCert, AuthError> {
@@ -323,6 +329,7 @@ impl KzEdsVerifier for KalkanWorkerVerifier {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "unit test assertions")]
 mod tests {
     use std::assert_matches;
 

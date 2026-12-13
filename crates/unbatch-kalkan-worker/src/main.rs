@@ -149,17 +149,14 @@ fn dispatch_on_engine_thread(engine: &mut Option<KalkanEngine>, req: WorkerReque
 
 fn load_runtime_config_from_env() -> (PathBuf, KalkanRuntimeConfig) {
     let socket_path = std::env::var("UNBATCH_KALKAN_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/run/unbatch/kalkan.sock"));
-    let library_path = std::env::var("UNBATCH_KALKAN_LIB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("libkalkancryptwr-64.so"));
+        .map_or_else(|_| PathBuf::from("/run/unbatch/kalkan.sock"), PathBuf::from);
+    let library_path =
+        std::env::var("UNBATCH_KALKAN_LIB").map_or_else(|_| PathBuf::from("libkalkancryptwr-64.so"), PathBuf::from);
     let ca_bundle_dir = std::env::var("UNBATCH_KALKAN_CA_DIR").ok().map(PathBuf::from);
     let crl_dir = std::env::var("UNBATCH_KALKAN_CRL_DIR").ok().map(PathBuf::from);
     let ocsp_url = std::env::var("UNBATCH_KALKAN_OCSP_URL").unwrap_or_else(|_| "http://ocsp.pki.gov.kz".to_owned());
     let allow_disabled_revocation = std::env::var("UNBATCH_KALKAN_ALLOW_DISABLED_REVOCATION")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
     (socket_path, KalkanRuntimeConfig { library_path, ca_bundle_dir, crl_dir, ocsp_url, allow_disabled_revocation })
 }
@@ -476,6 +473,7 @@ async fn main() -> ExitCode {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "unit test assertions")]
 mod tests {
     use super::*;
     use crate::protocol::IPC_PROTOCOL_VERSION;

@@ -14,8 +14,8 @@ use crate::store::{ChallengeStore, UserStore};
 
 pub const NCALAYER_CHALLENGE_KIND: &str = "kz_ncalayer_login";
 
-/// Challenge returned to the browser for signing via local NCALayer (`wss://127.0.0.1:13579`,
-/// compatible with both original NCALayer and OpenNCALayer desktop).
+/// Challenge returned to the browser for signing via local `NCALayer` (`wss://127.0.0.1:13579`,
+/// compatible with both original `NCALayer` and `OpenNCALayer` desktop).
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NcaLayerChallengeResponse {
@@ -32,7 +32,10 @@ struct StoredNcaLayerChallenge {
     payload_bytes_b64: String,
 }
 
-/// Issues a single-use structured v1 login challenge for NCALayer / OpenNCALayer desktop.
+/// Issues a single-use structured v1 login challenge for `NCALayer` / `OpenNCALayer` desktop.
+///
+/// # Errors
+/// Returns [`AuthError::Config`] if `challenge_ttl_secs < 1`, or [`AuthError::Storage`] if persisting the challenge fails.
 pub async fn create_ncalayer_challenge(
     config: &KzConfig,
     challenges: &dyn ChallengeStore,
@@ -69,6 +72,10 @@ pub async fn create_ncalayer_challenge(
 
 /// Atomically consumes `challenge_id`, verifies `cms_b64` via `verifier`, enforces all
 /// KZ EDS security checks, and binds the certificate to a `UserRecord`.
+///
+/// # Errors
+/// Returns [`AuthError::InvalidChallenge`] if the challenge is missing/expired, [`AuthError::KzEdsRejected`]
+/// if verification or policy checks fail, or [`AuthError::ProviderUnavailable`] / [`AuthError::Storage`] on backend error.
 #[expect(clippy::too_many_arguments, reason = "NCALayer CMS verification boundary")]
 pub async fn verify_ncalayer_cms(
     config: &KzConfig,

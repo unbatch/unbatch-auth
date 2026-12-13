@@ -9,25 +9,28 @@
 ///
 /// ```
 /// # #[cfg(feature = "kz")]
-/// # {
+/// # fn main() -> Result<(), &'static str> {
 /// use unbatch_auth::providers::kz::iin_bin::{compute_iin_bin_check_digit, is_valid_iin};
 ///
-/// let check = compute_iin_bin_check_digit("90010130012").unwrap();
+/// let check = compute_iin_bin_check_digit("90010130012").ok_or("invalid prefix")?;
 /// let iin = format!("90010130012{check}");
 /// assert!(is_valid_iin(&iin));
 /// assert!(!is_valid_iin("000000000000"));
+/// # Ok(())
 /// # }
+/// # #[cfg(not(feature = "kz"))]
+/// # fn main() {}
 /// ```
 #[must_use]
 pub fn validate_iin_bin(value: &str) -> bool {
+    const W1: [u32; 11] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    const W2: [u32; 11] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 2];
+
     let bytes = value.as_bytes();
-    if bytes.len() != 12 || !bytes.iter().all(|b| b.is_ascii_digit()) {
+    if bytes.len() != 12 || !bytes.iter().all(u8::is_ascii_digit) {
         return false;
     }
     let digits: [u32; 12] = std::array::from_fn(|i| u32::from(bytes[i] - b'0'));
-
-    const W1: [u32; 11] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-    const W2: [u32; 11] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 2];
 
     let sum1: u32 = W1.iter().zip(&digits[..11]).map(|(w, d)| w * d).sum();
     let rem1 = sum1 % 11;
@@ -70,13 +73,14 @@ pub fn is_valid_bin(value: &str) -> bool {
 /// Computes the 12th check digit for an 11-digit IIN/BIN prefix (returns `None` if pass-2 remainder is 10).
 #[must_use]
 pub fn compute_iin_bin_check_digit(prefix11: &str) -> Option<u8> {
+    const W1: [u32; 11] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    const W2: [u32; 11] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 2];
+
     let bytes = prefix11.as_bytes();
-    if bytes.len() != 11 || !bytes.iter().all(|b| b.is_ascii_digit()) {
+    if bytes.len() != 11 || !bytes.iter().all(u8::is_ascii_digit) {
         return None;
     }
     let digits: [u32; 11] = std::array::from_fn(|i| u32::from(bytes[i] - b'0'));
-    const W1: [u32; 11] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-    const W2: [u32; 11] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 2];
 
     let rem1 = W1.iter().zip(&digits).map(|(w, d)| w * d).sum::<u32>() % 11;
     let check = if rem1 == 10 {
@@ -294,6 +298,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used, reason = "unit test assertions")]
 mod tests {
     use super::*;
 
@@ -390,7 +395,7 @@ mod tests {
         assert_eq!(parsed4.organization.as_deref(), Some(r#"15" Monitor"#));
 
         // RFC 4514 \XX UTF-8 hex escapes (Cyrillic "ИВАН" = D0 98 D0 92 D0 90 D0 9D)
-        let hex_dn = r#"CN=\D0\98\D0\92\D0\90\D0\9D,SERIALNUMBER=IIN900101300123"#;
+        let hex_dn = r"CN=\D0\98\D0\92\D0\90\D0\9D,SERIALNUMBER=IIN900101300123";
         let parsed5 = parse_nca_subject_dn(hex_dn);
         assert_eq!(parsed5.common_name.as_deref(), Some("ИВАН"));
         assert_eq!(parsed5.iin.as_deref(), Some("900101300123"));
@@ -401,8 +406,8 @@ mod tests {
         assert!(parsed_dup_iin.has_conflicting_id);
         assert!(parsed_dup_iin.iin.is_none());
 
-        let dup_bin = "SERIALNUMBER=IIN900101300123,OU=BIN240540001234,OU=BIN210140009991";
-        let parsed_dup_bin = parse_nca_subject_dn(dup_bin);
+        let conflicting_bin = "SERIALNUMBER=IIN900101300123,OU=BIN240540001234,OU=BIN210140009991";
+        let parsed_dup_bin = parse_nca_subject_dn(conflicting_bin);
         assert!(parsed_dup_bin.has_conflicting_id);
         assert!(parsed_dup_bin.iin.is_none());
         assert!(parsed_dup_bin.bin.is_none());

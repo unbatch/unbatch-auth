@@ -1,4 +1,5 @@
 #![cfg(all(feature = "oidc", feature = "axum"))]
+#![expect(clippy::unwrap_used, clippy::expect_used, reason = "integration test assertions")]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -230,6 +231,7 @@ async fn read_body_string(resp: axum::response::Response) -> String {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "end-to-end OIDC PKCE and negative JWT security test suite")]
 async fn oidc_pkce_flow_and_all_negative_jwt_security_cases() {
     let idp = start_mock_idp().await;
 
@@ -356,6 +358,10 @@ async fn oidc_pkce_flow_and_all_negative_jwt_security_cases() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end OIDC state cookie binding, error redirect, and cross-provider isolation test"
+)]
 async fn oidc_login_csrf_cookie_binding_idp_error_and_unknown_provider() {
     let idp = start_mock_idp().await;
 
@@ -596,7 +602,7 @@ async fn oidc_login_csrf_cookie_binding_idp_error_and_unknown_provider() {
     let state_corp = extract_query_param(&loc_corp, "state");
     let ch_corp = extract_query_param(&loc_corp, "code_challenge");
     let nc_corp = extract_query_param(&loc_corp, "nonce");
-    let ck_corp = extract_set_cookie_pair(&st_corp, "unbatch_oidc_state").unwrap();
+    let cookie_corp = extract_set_cookie_pair(&st_corp, "unbatch_oidc_state").unwrap();
     idp.pending.lock().unwrap().insert("code-corp-survives".into(), (ch_corp, nc_corp));
 
     // Error callback sent to `partner` with `corp`'s state + cookie must NOT delete `corp`'s state.
@@ -606,7 +612,7 @@ async fn oidc_login_csrf_cookie_binding_idp_error_and_unknown_provider() {
             Request::builder()
                 .method(Method::GET)
                 .uri(format!("/auth/oidc/partner/callback?error=access_denied&state={state_corp}"))
-                .header(COOKIE, &ck_corp)
+                .header(COOKIE, &cookie_corp)
                 .header("x-forwarded-for", "198.51.100.7")
                 .body(Body::empty())
                 .unwrap(),
@@ -622,7 +628,7 @@ async fn oidc_login_csrf_cookie_binding_idp_error_and_unknown_provider() {
             Request::builder()
                 .method(Method::GET)
                 .uri(format!("/auth/oidc/corp/callback?code=code-corp-survives&state={state_corp}"))
-                .header(COOKIE, &ck_corp)
+                .header(COOKIE, &cookie_corp)
                 .header("x-forwarded-for", "198.51.100.8")
                 .body(Body::empty())
                 .unwrap(),
@@ -662,6 +668,7 @@ async fn oidc_login_csrf_cookie_binding_idp_error_and_unknown_provider() {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "end-to-end OIDC lockout, optional local MFA, and email_verified test")]
 async fn oidc_enforces_locked_until_optional_local_mfa_and_email_verified() {
     use unbatch_auth::UserStore;
     let idp = start_mock_idp().await;
@@ -795,18 +802,9 @@ async fn oidc_enforces_locked_until_optional_local_mfa_and_email_verified() {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "end-to-end ES256 and multi-audience azp OIDC integration test")]
 async fn oidc_es256_and_multi_audience_azp_validation() {
     use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
-
-    let rng = SystemRandom::new();
-    let ec_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-    let ec_kp = Arc::new(EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, ec_pkcs8.as_ref(), &rng).unwrap());
-    // Uncompressed SEC1 point: 0x04 || X(32) || Y(32)
-    let pub_bytes = ec_kp.public_key().as_ref();
-    assert_eq!(pub_bytes.len(), 65);
-    assert_eq!(pub_bytes[0], 0x04);
-    let x_b64 = URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]);
-    let y_b64 = URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]);
 
     #[derive(Clone)]
     struct EcIdp {
@@ -817,6 +815,16 @@ async fn oidc_es256_and_multi_audience_azp_validation() {
         pending: Arc<Mutex<HashMap<String, (String, String)>>>,
         azp: Arc<Mutex<Option<String>>>,
     }
+
+    let rng = SystemRandom::new();
+    let ec_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let ec_kp = Arc::new(EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, ec_pkcs8.as_ref(), &rng).unwrap());
+    // Uncompressed SEC1 point: 0x04 || X(32) || Y(32)
+    let pub_bytes = ec_kp.public_key().as_ref();
+    assert_eq!(pub_bytes.len(), 65);
+    assert_eq!(pub_bytes[0], 0x04);
+    let x_b64 = URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]);
+    let y_b64 = URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -909,8 +917,8 @@ async fn oidc_es256_and_multi_audience_azp_validation() {
     let ch1 = extract_query_param(&s1.authorization_url, "code_challenge");
     let nc1 = extract_query_param(&s1.authorization_url, "nonce");
     st.pending.lock().unwrap().insert("ec-ok".into(), (ch1, nc1));
-    let (issued, _) = svc.complete_oidc_callback("ec", "ec-ok", s1.state.expose(), &ctx).await.unwrap();
-    assert_eq!(issued.principal.username, "ec_alice");
+    let (session_ok, _) = svc.complete_oidc_callback("ec", "ec-ok", s1.state.expose(), &ctx).await.unwrap();
+    assert_eq!(session_ok.principal.username, "ec_alice");
 
     // 2. Multi-aud with WRONG azp fails closed!
     *st.azp.lock().unwrap() = Some("other-service".into());
@@ -932,9 +940,23 @@ async fn oidc_es256_and_multi_audience_azp_validation() {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "end-to-end RS256 signing and JWKS key rotation test")]
 async fn oidc_rs256_signing_and_jwks_key_rotation_refresh() {
     use base64::engine::general_purpose::STANDARD as BASE64_STD;
     use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
+
+    fn rsa_jwk(kid: &str, n: &str) -> Value {
+        json!({ "kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256", "n": n, "e": "AQAB" })
+    }
+
+    #[derive(Clone)]
+    struct RsaIdp {
+        issuer: String,
+        kp1: Arc<RsaKeyPair>,
+        kp2: Arc<RsaKeyPair>,
+        rotated: Arc<std::sync::atomic::AtomicBool>,
+        pending: Arc<Mutex<HashMap<String, (String, String)>>>,
+    }
 
     // Synthetic test-only 2048-bit RSA PKCS#8 DER fixtures (never used outside this offline test).
     const TEST_RSA_PKCS8_B64_1: &str = concat!(
@@ -1001,19 +1023,6 @@ async fn oidc_rs256_signing_and_jwks_key_rotation_refresh() {
     let der2 = BASE64_STD.decode(TEST_RSA_PKCS8_B64_2).unwrap();
     let kp1 = Arc::new(RsaKeyPair::from_pkcs8(&der1).unwrap());
     let kp2 = Arc::new(RsaKeyPair::from_pkcs8(&der2).unwrap());
-
-    fn rsa_jwk(kid: &str, n: &str) -> Value {
-        json!({ "kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256", "n": n, "e": "AQAB" })
-    }
-
-    #[derive(Clone)]
-    struct RsaIdp {
-        issuer: String,
-        kp1: Arc<RsaKeyPair>,
-        kp2: Arc<RsaKeyPair>,
-        rotated: Arc<std::sync::atomic::AtomicBool>,
-        pending: Arc<Mutex<HashMap<String, (String, String)>>>,
-    }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

@@ -71,8 +71,8 @@ pub trait UserStore: Send + Sync {
         attributes: BTreeMap<String, String>,
     ) -> Result<(), AuthError>;
 
-    /// Narrow profile sync for external IdP logins (OIDC / LDAP): updates ONLY `display_name`,
-    /// `email`, `groups`, and IdP-managed `attributes` (pruning keys in `managed_attr_keys` that
+    /// Narrow profile sync for external `IdP` logins (OIDC / LDAP): updates ONLY `display_name`,
+    /// `email`, `groups`, and `IdP`-managed `attributes` (pruning keys in `managed_attr_keys` that
     /// were removed upstream) ONLY when `disabled = FALSE`.
     ///
     /// Security invariant: NEVER touches `disabled`, `roles`, `totp_secret_enc`, `totp_enabled`,
@@ -258,9 +258,9 @@ pub struct MemoryAuthStore {
 impl fmt::Debug for MemoryAuthStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemoryAuthStore")
-            .field("users_count", &self.users.read().map(|g| g.len()).unwrap_or(0))
-            .field("sessions_count", &self.sessions.read().map(|g| g.len()).unwrap_or(0))
-            .field("challenges_count", &self.challenges.read().map(|g| g.len()).unwrap_or(0))
+            .field("users_count", &self.users.read().map_or(0, |g| g.len()))
+            .field("sessions_count", &self.sessions.read().map_or(0, |g| g.len()))
+            .field("challenges_count", &self.challenges.read().map_or(0, |g| g.len()))
             .finish_non_exhaustive()
     }
 }
@@ -671,7 +671,7 @@ impl ChallengeStore for MemoryAuthStore {
     async fn consume_challenge_once(&self, id: &str, kind: &str) -> Result<Option<Value>, AuthError> {
         let mut guard = self.challenges.write().map_err(|_| AuthError::storage("lock poisoned"))?;
         let now = now_unix_secs();
-        if !guard.get(id).is_some_and(|entry| entry.kind == kind) {
+        if guard.get(id).is_none_or(|entry| entry.kind != kind) {
             return Ok(None);
         }
         let Some(entry) = guard.remove(id) else {
@@ -695,7 +695,7 @@ impl ChallengeStore for MemoryAuthStore {
             && entry.expires_at > now
             && entry.status == expected_status
         {
-            entry.status = new_status.to_owned();
+            new_status.clone_into(&mut entry.status);
             entry.payload = payload;
             return Ok(true);
         }
@@ -812,6 +812,7 @@ impl ApiTokenStore for MemoryAuthStore {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "unit test assertions")]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -885,6 +886,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "minimal stub trait implementation for verifying default fail-closed methods"
+    )]
     async fn trait_defaults_fail_closed_with_storage_error() {
         struct MinimalStore;
 

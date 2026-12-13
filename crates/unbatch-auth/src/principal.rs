@@ -61,7 +61,7 @@ impl fmt::Debug for SecretString {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Principal {
-    /// Stable internal user identifier (UUIDv4).
+    /// Stable internal user identifier (`UUIDv4`).
     pub user_id: String,
     /// External or provider-scoped subject identifier (OIDC `sub`, LDAP DN/GUID, etc.).
     pub subject: String,

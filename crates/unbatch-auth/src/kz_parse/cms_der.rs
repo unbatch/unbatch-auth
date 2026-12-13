@@ -1,5 +1,5 @@
 //! Minimal, strict, pure-Rust ASN.1 BER->DER canonicalizer and parser for Kazakhstan NCA RK
-//! X.509 certificates, CMS `SignedData` containers, and XMLDSig documents
+//! X.509 certificates, CMS `SignedData` containers, and `XMLDSig` documents
 //! (`#![forbid(unsafe_code)]`, zero external C dependencies).
 //!
 //! Shared across `OpenNcaLayerHttpVerifier`, `NcaNodeVerifier`, and `unbatch-kalkan-worker` to:
@@ -10,8 +10,8 @@
 //!    `Validity` (`notBefore`/`notAfter`), `SerialNumber`, `BasicConstraints` (`cA`), `KeyUsage`
 //!    (`digitalSignature`, `nonRepudiation`), and `ExtendedKeyUsage` (`id-kp-clientAuth`
 //!    `1.3.6.1.5.5.7.3.2`) instead of trusting heuristics or echoing the caller's policy.
-//! 4. Extract signer X.509 certificates from XMLDSig strictly via `roxmltree` (`allow_dtd: false`)
-//!    with exact XMLDSig namespace verification and enveloped anti-XSW structural checks.
+//! 4. Extract signer X.509 certificates from `XMLDSig` strictly via `roxmltree` (`allow_dtd: false`)
+//!    with exact `XMLDSig` namespace verification and enveloped anti-XSW structural checks.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -22,7 +22,7 @@ use crate::kz_parse::iin_bin::NcaSubjectDn;
 pub const MAX_CMS_DER_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum base64-encoded CMS input size (3 MiB).
 pub const MAX_CMS_B64_BYTES: usize = 3 * 1024 * 1024;
-/// Maximum XMLDSig document size (2 MiB).
+/// Maximum `XMLDSig` document size (2 MiB).
 pub const MAX_XML_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum ASN.1 nesting depth permitted during iterative BER->DER canonicalization.
 const MAX_BER_DEPTH: usize = 32;
@@ -53,7 +53,7 @@ const OID_EKU_CLIENT_AUTH: &str = "1.3.6.1.5.5.7.3.2";
 const XMLDSIG_NS: &str = "http://www.w3.org/2000/09/xmldsig#";
 const XMLDSIG_ENVELOPED_TRANSFORM: &str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
 
-/// Error returned by the pure-Rust ASN.1 / CMS / X.509 / XMLDSig parser module.
+/// Error returned by the pure-Rust ASN.1 / CMS / X.509 / `XMLDSig` parser module.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KzParseError {
     #[error("{0}")]
@@ -148,6 +148,9 @@ pub struct ParsedCmsSignedData {
 }
 
 /// Decodes a Base64-encoded (optionally line-wrapped or PEM-armored) CMS blob with strict size bounds.
+///
+/// # Errors
+/// Returns [`KzParseError::MalformedInput`] if the input is empty, invalid Base64, or exceeds size limits.
 pub fn decode_cms_base64(input: &str) -> Result<Vec<u8>, KzParseError> {
     let malformed = |msg: &str| KzParseError::MalformedInput(msg.into());
     if input.len() > MAX_CMS_B64_BYTES {
@@ -176,6 +179,9 @@ pub fn decode_cms_base64(input: &str) -> Result<Vec<u8>, KzParseError> {
 }
 
 /// Encodes a single DER tag-length-value element into `out`, enforcing the 2 MiB output cap.
+///
+/// # Errors
+/// Returns [`KzParseError::MalformedInput`] if the encoded output would exceed [`MAX_CMS_DER_BYTES`].
 pub fn encode_der_tlv(tag: u8, value: &[u8], out: &mut Vec<u8>) -> Result<(), KzParseError> {
     let malformed = |msg: &str| KzParseError::MalformedInput(msg.into());
     let len = value.len();
@@ -226,12 +232,11 @@ pub fn encode_der_tlv(tag: u8, value: &[u8], out: &mut Vec<u8>) -> Result<(), Kz
 /// - Flattens constructed `OCTET STRING` (`0x24`, including nested `0x24`) into a single primitive `0x04`.
 /// - Rejects trailing bytes after the top-level TLV, high-tag-number forms, primitive indefinite lengths,
 ///   and non-OCTET-STRING children inside constructed `OCTET STRING`.
+///
+/// # Errors
+/// Returns [`KzParseError::MalformedInput`] on malformed BER/DER structure, depth overflow, or size-cap violation.
+#[expect(clippy::too_many_lines, reason = "iterative ASN.1 BER->DER state machine avoids recursion")]
 pub fn ber_to_der(input: &[u8]) -> Result<Vec<u8>, KzParseError> {
-    let malformed = |msg: &str| KzParseError::MalformedInput(msg.into());
-    if input.is_empty() || input.len() > MAX_CMS_DER_BYTES {
-        return Err(malformed("ASN.1 input is empty or exceeds 2 MiB limit"));
-    }
-
     enum FrameKind {
         Constructed { tag: u8, definite_end: Option<usize> },
         OctetString { definite_end: Option<usize> },
@@ -240,6 +245,11 @@ pub fn ber_to_der(input: &[u8]) -> Result<Vec<u8>, KzParseError> {
     struct BerFrame {
         kind: FrameKind,
         buf: Vec<u8>,
+    }
+
+    let malformed = |msg: &str| KzParseError::MalformedInput(msg.into());
+    if input.is_empty() || input.len() > MAX_CMS_DER_BYTES {
+        return Err(malformed("ASN.1 input is empty or exceeds 2 MiB limit"));
     }
 
     let mut stack: Vec<BerFrame> = Vec::with_capacity(16);
@@ -509,6 +519,9 @@ fn decode_asn1_string(tag: u8, bytes: &[u8]) -> Option<String> {
 
 /// Inspects a canonical DER CMS `ContentInfo` (`SignedData`) to determine attached vs detached
 /// mode and count `signerInfos` entries without requiring full X.509/SignerInfo field parsing.
+///
+/// # Errors
+/// Returns [`KzParseError::MalformedInput`] if `der` is not a structurally valid CMS `SignedData` envelope.
 pub fn inspect_cms_signed_data(der: &[u8]) -> Result<CmsInspection, KzParseError> {
     let malformed = |msg: &str| KzParseError::MalformedInput(msg.into());
     let content_info = read_tlv(der).ok_or_else(|| malformed("invalid CMS DER envelope"))?;
@@ -591,6 +604,10 @@ pub fn inspect_cms_signed_data(der: &[u8]) -> Result<CmsInspection, KzParseError
 /// Classifies an X.509 certificate (raw DER or PEM) as Root CA, Intermediate CA, or End-Entity
 /// by inspecting its ASN.1 `TBSCertificate` (`BasicConstraints.cA` and `issuer == subject`),
 /// NEVER by filename conventions.
+///
+/// # Errors
+/// Returns a static diagnostic string if `raw_file` is not a valid DER or PEM X.509 certificate.
+#[expect(clippy::too_many_lines, reason = "linear ASN.1 TBSCertificate walk for CA role classification")]
 pub fn classify_x509_ca_role(raw_file: &[u8]) -> Result<X509CaRole, &'static str> {
     let der_owned: Vec<u8>;
     let der_bytes: &[u8] = if let Ok(text) = std::str::from_utf8(raw_file)
@@ -723,6 +740,9 @@ pub fn classify_x509_ca_role(raw_file: &[u8]) -> Result<X509CaRole, &'static str
 /// Returns `(canonical_der_bytes, parsed)` so callers (such as `OpenNcaLayerHttpVerifier` and
 /// `NcaNodeVerifier`) forward the **exact** canonical DER bytes to the crypto verifier,
 /// eliminating BER-vs-DER parser differentials.
+///
+/// # Errors
+/// Returns [`KzParseError`] if BER canonicalization or CMS `SignedData` parsing fails.
 pub fn canonicalize_and_parse_cms_signed_data(cms_ber: &[u8]) -> Result<(Vec<u8>, ParsedCmsSignedData), KzParseError> {
     let canonical = ber_to_der(cms_ber)?;
     let parsed = parse_canonical_cms_signed_data(&canonical)?;
@@ -731,12 +751,16 @@ pub fn canonicalize_and_parse_cms_signed_data(cms_ber: &[u8]) -> Result<(Vec<u8>
 
 /// Parses a DER/BER-encoded CMS `ContentInfo` (`SignedData`) to extract encapsulated content
 /// (if attached), all embedded X.509 certificates, and all `SignerInfo` identifiers.
+///
+/// # Errors
+/// Returns [`KzParseError`] if BER canonicalization or CMS `SignedData` parsing fails.
 #[cfg(test)]
 pub fn parse_cms_signed_data(cms_der: &[u8]) -> Result<ParsedCmsSignedData, KzParseError> {
     let (_, parsed) = canonicalize_and_parse_cms_signed_data(cms_der)?;
     Ok(parsed)
 }
 
+#[expect(clippy::too_many_lines, reason = "canonical CMS SignedData DER grammar parser")]
 fn parse_canonical_cms_signed_data(cms_der: &[u8]) -> Result<ParsedCmsSignedData, KzParseError> {
     let malformed = |msg: &str| KzParseError::MalformedInput(msg.into());
 
@@ -786,7 +810,9 @@ fn parse_canonical_cms_signed_data(cms_der: &[u8]) -> Result<ParsedCmsSignedData
     if econtent_type.tag != TAG_OID {
         return Err(malformed("encapContentInfo eContentType must be OID"));
     }
-    let encapsulated_content = if !econtent_type.rest.is_empty() {
+    let encapsulated_content = if econtent_type.rest.is_empty() {
+        None
+    } else {
         let econtent_ctx = read_tlv(econtent_type.rest).ok_or_else(|| malformed("invalid eContent [0]"))?;
         if econtent_ctx.tag != 0xA0 || !econtent_ctx.rest.is_empty() {
             return Err(malformed("encapContentInfo eContent must be a single [0] wrapper"));
@@ -798,8 +824,6 @@ fn parse_canonical_cms_signed_data(cms_der: &[u8]) -> Result<ParsedCmsSignedData
             return Err(malformed("encapContentInfo eContent must contain a single OCTET STRING"));
         }
         Some(oct.value.to_vec())
-    } else {
-        None
     };
 
     // Enforce canonical SignedData field order:
@@ -939,6 +963,7 @@ fn parse_signer_info(si_value: &[u8]) -> Result<CmsSignerIdentifier, KzParseErro
 /// - Fails closed (`None`) if zero certificates match OR if more than one certificate matches
 ///   the same `SignerIdentifier` (defends against duplicate-serial/SKI cert stuffing).
 /// - Fails closed (`None`) if the matched certificate is a CA (`BasicConstraints cA=TRUE`).
+#[must_use]
 pub fn select_signer_cert<'a>(
     certs: &'a [ParsedX509Cert],
     signer_infos: &[CmsSignerIdentifier],
@@ -977,11 +1002,15 @@ fn normalize_serial_hex(s: &str) -> &str {
 }
 
 /// Parses a DER/BER-encoded X.509 v1/v3 certificate into NCA RK identity & key-usage metadata.
+///
+/// # Errors
+/// Returns [`KzParseError`] if BER canonicalization, ASN.1 structure, or Subject DN validation fails.
 pub fn parse_x509_certificate(cert_der: &[u8]) -> Result<ParsedX509Cert, KzParseError> {
     let canonical = ber_to_der(cert_der)?;
     parse_canonical_x509_certificate(&canonical)
 }
 
+#[expect(clippy::too_many_lines, reason = "canonical X.509 TBSCertificate and extension parser")]
 fn parse_canonical_x509_certificate(cert_der: &[u8]) -> Result<ParsedX509Cert, KzParseError> {
     let malformed = |msg: &str| KzParseError::MalformedInput(msg.into());
 
@@ -1142,6 +1171,9 @@ fn node_has_id_attr(node: roxmltree::Node<'_, '_>, target_id: &str) -> bool {
 /// of the root element, a single `<ds:Reference>` covering the root (`URI=""` or unique `#<root-id>`),
 /// and strictly `enveloped-signature` (+ optional standard C14N) transforms (defends against XML
 /// Signature Wrapping / Duplicate-ID / XPath-filter attacks).
+///
+/// # Errors
+/// Returns [`KzParseError::MalformedInput`] if the XML violates size, DTD, signature placement, or transform invariants.
 pub fn validate_enveloped_xml_structure(signed_xml: &str) -> Result<(), KzParseError> {
     let malformed = |reason: &str| KzParseError::MalformedInput(reason.into());
     if signed_xml.trim().is_empty() || signed_xml.len() > MAX_XML_BYTES {
@@ -1191,7 +1223,7 @@ pub fn validate_enveloped_xml_structure(signed_xml: &str) -> Result<(), KzParseE
     }))
     .ok_or_else(|| malformed("XMLDSig <Reference> must contain exactly 1 <Transforms> element"))?;
     let mut has_enveloped_transform = false;
-    for child in transforms.children().filter(|n| n.is_element()) {
+    for child in transforms.children().filter(roxmltree::Node::is_element) {
         if child.tag_name().namespace() != Some(XMLDSIG_NS) || child.tag_name().name() != "Transform" {
             return Err(malformed("XMLDSig <Transforms> contains unexpected child element"));
         }
@@ -1213,20 +1245,21 @@ pub fn validate_enveloped_xml_structure(signed_xml: &str) -> Result<(), KzParseE
     Ok(())
 }
 
-/// Strictly extracts the signer X.509 DER certificate from an XMLDSig document using `roxmltree`
-/// (`allow_dtd: false`, exact XMLDSig namespace `http://www.w3.org/2000/09/xmldsig#`).
+/// Strictly extracts the signer X.509 DER certificate from an `XMLDSig` document using `roxmltree`
+/// (`allow_dtd: false`, exact `XMLDSig` namespace `http://www.w3.org/2000/09/xmldsig#`).
 ///
 /// Security invariants:
 /// - Rejects XML documents exceeding [`MAX_XML_BYTES`] (2 MiB) or containing DTDs/entities.
-/// - Enforces exact XMLDSig namespace `http://www.w3.org/2000/09/xmldsig#` and strictly walks
+/// - Enforces exact `XMLDSig` namespace `http://www.w3.org/2000/09/xmldsig#` and strictly walks
 ///   the direct child path `ds:Signature/ds:KeyInfo/ds:X509Data/ds:X509Certificate`.
 /// - Immune to processing-instruction smuggling (`<?open <!-- ?>`), quoted `/>` attributes,
 ///   decoy namespaces, and XML comments/CDATA.
 /// - Properly decodes XML character references such as `&#13;` / `&#xD;` produced by Apache
-///   Santuario / KalkanCrypt / OpenNCALayer line-wrapped Base64.
+///   Santuario / `KalkanCrypt` / `OpenNCALayer` line-wrapped Base64.
 /// - Filters out CA certificates (`BasicConstraints cA=TRUE`) unconditionally (including when
 ///   only a single certificate is present) and fails closed unless exactly one unique non-CA
 ///   end-entity certificate remains.
+#[must_use]
 pub fn extract_x509_from_xml(signed_xml: &str) -> Option<Vec<u8>> {
     if signed_xml.is_empty() || signed_xml.len() > MAX_XML_BYTES {
         return None;
@@ -1422,6 +1455,7 @@ fn parse_ascii_digits(slice: &str) -> Option<i64> {
 }
 
 /// Parses an ASN.1 `UTCTime` (`0x17`) or `GeneralizedTime` (`0x18`) value into Unix seconds.
+#[must_use]
 pub fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Option<i64> {
     if !bytes.is_ascii() {
         return None;
@@ -1473,6 +1507,7 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 }
 
 /// Converts a UTC civil date/time (year `1970..=9999`) to Unix epoch seconds using checked arithmetic.
+#[must_use]
 pub fn civil_to_unix_secs(year: i64, month: u32, day: u32, hour: i64, min: i64, sec: i64) -> Option<i64> {
     if !(1970..=9999).contains(&year)
         || !(1..=12).contains(&month)
@@ -1510,7 +1545,7 @@ fn parse_extension(ext_value: &[u8]) -> Option<(String, &[u8])> {
     Some((oid, oct.value))
 }
 
-/// Returns `(digital_signature, non_repudiation)` from a KeyUsage BIT STRING extension.
+/// Returns `(digital_signature, non_repudiation)` from a `KeyUsage` BIT STRING extension.
 fn parse_key_usage_bits(extn_val: &[u8]) -> (bool, bool) {
     // KeyUsage ::= BIT STRING { digitalSignature (0), nonRepudiation (1), ... }
     // Bit 0 is MSB (0x80), bit 1 (nonRepudiation/contentCommitment) is 0x40 of the first content byte.
@@ -1552,6 +1587,7 @@ fn parse_eku_has_oid(extn_val: &[u8], expected_oid: &str) -> bool {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "unit test DER fixtures and assertions")]
 pub(crate) mod test_der {
     use super::*;
 
@@ -1604,7 +1640,7 @@ pub(crate) mod test_der {
         let mut tbs = Vec::new();
         tbs.extend_from_slice(&der_tlv(0xA0, &der_tlv(TAG_INTEGER, &[0x02])));
         tbs.extend_from_slice(&der_tlv(TAG_INTEGER, serial));
-        tbs.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113549, 1, 1, 11])));
+        tbs.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113_549, 1, 1, 11])));
         let issuer = der_rdn(&[2, 5, 4, 3], "NCA RK GOST 2022");
         tbs.extend_from_slice(&der_tlv(TAG_SEQUENCE, &issuer));
         let mut val = der_tlv(TAG_UTC_TIME, not_before_utc.as_bytes());
@@ -1627,9 +1663,8 @@ pub(crate) mod test_der {
         }
         if has_auth || has_sign {
             let (unused, bits) = match (has_auth, has_sign) {
-                (true, true) => (6u8, 0xC0u8),  // digitalSignature | nonRepudiation
-                (true, false) => (7u8, 0x80u8), // digitalSignature
-                (false, true) => (6u8, 0xC0u8), // digitalSignature | nonRepudiation
+                (true | false, true) => (6u8, 0xC0u8), // digitalSignature | nonRepudiation
+                (true, false) => (7u8, 0x80u8),        // digitalSignature
                 (false, false) => unreachable!(),
             };
             let mut ku_ext = der_oid(&[2, 5, 29, 15]);
@@ -1645,7 +1680,7 @@ pub(crate) mod test_der {
         tbs.extend_from_slice(&der_tlv(0xA3, &der_tlv(TAG_SEQUENCE, &exts)));
 
         let mut cert = der_tlv(TAG_SEQUENCE, &tbs);
-        cert.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113549, 1, 1, 11])));
+        cert.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113_549, 1, 1, 11])));
         cert.extend_from_slice(&der_tlv(TAG_BIT_STRING, &[0x00, 0x01]));
         der_tlv(TAG_SEQUENCE, &cert)
     }
@@ -1684,7 +1719,7 @@ pub(crate) mod test_der {
         ias.extend_from_slice(&der_tlv(TAG_INTEGER, serial));
         si.extend_from_slice(&der_tlv(TAG_SEQUENCE, &ias));
         si.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[2, 16, 840, 1, 101, 3, 4, 2, 1])));
-        si.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113549, 1, 1, 11])));
+        si.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113_549, 1, 1, 11])));
         si.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &[0x01, 0x02]));
         der_tlv(TAG_SEQUENCE, &si)
     }
@@ -1694,7 +1729,7 @@ pub(crate) mod test_der {
         si.extend_from_slice(&der_tlv(TAG_INTEGER, &[0x03]));
         si.extend_from_slice(&der_tlv(0x80, ski));
         si.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[2, 16, 840, 1, 101, 3, 4, 2, 1])));
-        si.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113549, 1, 1, 11])));
+        si.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113_549, 1, 1, 11])));
         si.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &[0x01, 0x02]));
         der_tlv(TAG_SEQUENCE, &si)
     }
@@ -1707,7 +1742,7 @@ pub(crate) mod test_der {
         let mut sd = Vec::new();
         sd.extend_from_slice(&der_tlv(TAG_INTEGER, &[0x01]));
         sd.extend_from_slice(&der_tlv(TAG_SET, &[]));
-        let mut encap = der_oid(&[1, 2, 840, 113549, 1, 7, 1]);
+        let mut encap = der_oid(&[1, 2, 840, 113_549, 1, 7, 1]);
         if let Some(payload) = attached_payload {
             encap.extend_from_slice(&der_tlv(0xA0, &der_tlv(TAG_OCTET_STRING, payload)));
         }
@@ -1723,7 +1758,7 @@ pub(crate) mod test_der {
         }
         sd.extend_from_slice(&der_tlv(TAG_SET, &sis_concat));
 
-        let mut ci = der_oid(&[1, 2, 840, 113549, 1, 7, 2]);
+        let mut ci = der_oid(&[1, 2, 840, 113_549, 1, 7, 2]);
         ci.extend_from_slice(&der_tlv(0xA0, &der_tlv(TAG_SEQUENCE, &sd)));
         der_tlv(TAG_SEQUENCE, &ci)
     }
@@ -1862,7 +1897,7 @@ pub(crate) mod test_der {
         si_bad_ski.extend_from_slice(&der_tlv(TAG_INTEGER, &[0x03]));
         si_bad_ski.extend_from_slice(&der_tlv(0xA0, &der_tlv(TAG_OCTET_STRING, &[0x55, 0x66])));
         si_bad_ski.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[2, 16, 840, 1, 101, 3, 4, 2, 1])));
-        si_bad_ski.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113549, 1, 1, 11])));
+        si_bad_ski.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113_549, 1, 1, 11])));
         si_bad_ski.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &[0x01, 0x02]));
         let si_bad_ski_seq = der_tlv(TAG_SEQUENCE, &si_bad_ski);
         let cms_bad_ski = build_test_cms_multi(&[&real_sign], &[&si_bad_ski_seq], Some(b"payload"));
@@ -1873,7 +1908,7 @@ pub(crate) mod test_der {
         let mut tbs = Vec::new();
         tbs.extend_from_slice(&der_tlv(0xA0, &der_tlv(TAG_INTEGER, &[0x02])));
         tbs.extend_from_slice(&der_tlv(TAG_INTEGER, serial));
-        tbs.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113549, 1, 1, 11])));
+        tbs.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113_549, 1, 1, 11])));
         tbs.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_rdn(&[2, 5, 4, 3], cn)));
         let mut val = der_tlv(TAG_UTC_TIME, b"250101000000Z");
         val.extend_from_slice(&der_tlv(TAG_UTC_TIME, b"350101000000Z"));
@@ -1887,12 +1922,13 @@ pub(crate) mod test_der {
         tbs.extend_from_slice(&der_tlv(0xA3, &der_tlv(TAG_SEQUENCE, &der_tlv(TAG_SEQUENCE, &bc_ext))));
 
         let mut cert = der_tlv(TAG_SEQUENCE, &tbs);
-        cert.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113549, 1, 1, 11])));
+        cert.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113_549, 1, 1, 11])));
         cert.extend_from_slice(&der_tlv(TAG_BIT_STRING, &[0x00, 0x01]));
         der_tlv(TAG_SEQUENCE, &cert)
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "comprehensive XMLDSig X.509 extraction security test cases")]
     fn xml_x509_extraction_blocks_pi_smuggling_quoted_attrs_decoy_ns_ca_only_and_handles_cr_entities() {
         let decoy_auth = build_test_nca_cert(
             &[0xaa, 0x01],
@@ -2080,11 +2116,11 @@ pub(crate) mod test_der {
         let mut sd = Vec::new();
         sd.extend_from_slice(&der_tlv(TAG_INTEGER, &[0x01]));
         sd.extend_from_slice(&der_tlv(TAG_SET, &[]));
-        let mut bad_encap = der_oid(&[1, 2, 840, 113549, 1, 7, 1]);
+        let mut bad_encap = der_oid(&[1, 2, 840, 113_549, 1, 7, 1]);
         bad_encap.extend_from_slice(&der_tlv(0xA1, &[0x01, 0x02]));
         sd.extend_from_slice(&der_tlv(TAG_SEQUENCE, &bad_encap));
         sd.extend_from_slice(&der_tlv(TAG_SET, &[]));
-        let mut ci = der_oid(&[1, 2, 840, 113549, 1, 7, 2]);
+        let mut ci = der_oid(&[1, 2, 840, 113_549, 1, 7, 2]);
         ci.extend_from_slice(&der_tlv(0xA0, &der_tlv(TAG_SEQUENCE, &sd)));
         let cms = der_tlv(TAG_SEQUENCE, &ci);
         assert!(matches!(parse_cms_signed_data(&cms), Err(KzParseError::MalformedInput(_))));
@@ -2125,10 +2161,10 @@ pub(crate) mod test_der {
         let mut sd_with_crl = Vec::new();
         sd_with_crl.extend_from_slice(&der_tlv(TAG_INTEGER, &[0x01]));
         sd_with_crl.extend_from_slice(&der_tlv(TAG_SET, &[]));
-        sd_with_crl.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113549, 1, 7, 1])));
+        sd_with_crl.extend_from_slice(&der_tlv(TAG_SEQUENCE, &der_oid(&[1, 2, 840, 113_549, 1, 7, 1])));
         sd_with_crl.extend_from_slice(&der_tlv(0xA1, &der_tlv(TAG_SEQUENCE, &[])));
         sd_with_crl.extend_from_slice(&der_tlv(TAG_SET, &si1));
-        let mut ci_with_crl = der_oid(&[1, 2, 840, 113549, 1, 7, 2]);
+        let mut ci_with_crl = der_oid(&[1, 2, 840, 113_549, 1, 7, 2]);
         ci_with_crl.extend_from_slice(&der_tlv(0xA0, &der_tlv(TAG_SEQUENCE, &sd_with_crl)));
         let crl_only_detached = der_tlv(TAG_SEQUENCE, &ci_with_crl);
 

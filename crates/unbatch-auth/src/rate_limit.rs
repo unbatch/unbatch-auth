@@ -108,8 +108,10 @@ impl RateLimiter {
     }
 
     /// Checks and records an attempt for `key` at `now_unix`.
-    /// Returns `Err(AuthError::RateLimited { retry_after_secs })` if the bucket is exhausted
-    /// or if the hard cardinality cap is saturated under a distributed flood.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::RateLimited`] if the bucket is exhausted or if the hard cardinality cap
+    /// is saturated under a distributed flood, or [`AuthError::Storage`] if the internal lock is poisoned.
     pub fn check_and_record(&self, key: &str, now_unix: i64) -> Result<(), AuthError> {
         if self.max_attempts == 0 {
             return Ok(());
@@ -163,6 +165,7 @@ impl RateLimiter {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "unit test assertions")]
 mod tests {
     use std::assert_matches;
 

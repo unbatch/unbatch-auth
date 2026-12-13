@@ -300,20 +300,10 @@ impl AuthError {
         match self {
             // Both InvalidCredentials and AccountLocked intentionally map to the exact same
             // 401 InvalidCredentials response to prevent username/lockout enumeration.
-            Self::InvalidCredentials => ProblemDetails {
+            Self::InvalidCredentials | Self::AccountLocked { .. } => ProblemDetails {
                 problem_type: PublicErrorCode::InvalidCredentials.problem_type_urn().to_owned(),
                 title: "Invalid credentials".to_owned(),
                 status: 401,
-                detail: "Authentication failed".to_owned(),
-                code: Some(PublicErrorCode::InvalidCredentials),
-                retry_after_secs: None,
-                challenge_token: None,
-            },
-            Self::AccountLocked { .. } => ProblemDetails {
-                problem_type: PublicErrorCode::InvalidCredentials.problem_type_urn().to_owned(),
-                title: "Invalid credentials".to_owned(),
-                status: 401,
-                // Intentionally identical public message to prevent user enumeration.
                 detail: "Authentication failed".to_owned(),
                 code: Some(PublicErrorCode::InvalidCredentials),
                 retry_after_secs: None,

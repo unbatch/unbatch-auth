@@ -17,14 +17,14 @@ use crate::providers::kz::{
 };
 use crate::tls::build_reqwest_client;
 
-/// Maximum HTTP response body accepted from NCANode (2 MiB).
+/// Maximum HTTP response body accepted from `NCANode` (2 MiB).
 const MAX_NCANODE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Configuration for [`NcaNodeVerifier`], an HTTP adapter to a locally deployed NCANode v3 instance.
+/// Configuration for [`NcaNodeVerifier`], an HTTP adapter to a locally deployed `NCANode` v3 instance.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NcaNodeConfig {
-    /// Base URL of the local NCANode service (e.g. `http://127.0.0.1:14579` or `https://ncanode.internal:14579`).
+    /// Base URL of the local `NCANode` service (e.g. `http://127.0.0.1:14579` or `https://ncanode.internal:14579`).
     pub base_url: String,
     pub extra_ca_pem: Option<String>,
     pub timeout_secs: u64,
@@ -51,7 +51,7 @@ impl NcaNodeConfig {
     }
 }
 
-/// [`KzEdsVerifier`] adapter targeting local NCANode v3 (`POST /cms/verify`, `POST /xml/verify`).
+/// [`KzEdsVerifier`] adapter targeting local `NCANode` v3 (`POST /cms/verify`, `POST /xml/verify`).
 #[derive(Debug)]
 pub struct NcaNodeVerifier {
     base_url: String,
@@ -59,6 +59,11 @@ pub struct NcaNodeVerifier {
 }
 
 impl NcaNodeVerifier {
+    /// Creates a new `NCANode` v3 HTTP verifier after validating `config`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Config`] if `base_url` or optional custom CA PEM is invalid.
+    #[expect(clippy::needless_pass_by_value, reason = "owned config parameter matches other verifier constructors")]
     pub fn new(config: NcaNodeConfig) -> Result<Self, AuthError> {
         let base_url = validate_backend_base_url(&config.base_url, config.allow_insecure_http, "NCANode")?;
         let http =
@@ -101,7 +106,6 @@ impl NcaNodeVerifier {
     }
 
     fn map_cms_response(
-        &self,
         resp: NcaNodeCmsVerifyResponse,
         verified_payload: Vec<u8>,
         policy: KzKeyUsagePolicy,
@@ -169,11 +173,10 @@ impl NcaNodeVerifier {
         }
 
         let leaf = &signer_entry.certificates[0];
-        self.map_leaf_cert(leaf, verified_payload, policy, leaf_revocation_checked, revocation_required)
+        Self::map_leaf_cert(leaf, verified_payload, policy, leaf_revocation_checked, revocation_required)
     }
 
     fn map_xml_response(
-        &self,
         resp: NcaNodeXmlVerifyResponse,
         verified_payload: Vec<u8>,
         policy: KzKeyUsagePolicy,
@@ -212,11 +215,10 @@ impl NcaNodeVerifier {
                 reason: resp.message.unwrap_or_else(|| "NCANode marked XML signature invalid".into()),
             });
         }
-        self.map_leaf_cert(leaf, verified_payload, policy, revocation_checked, revocation_required)
+        Self::map_leaf_cert(leaf, verified_payload, policy, revocation_checked, revocation_required)
     }
 
     fn map_leaf_cert(
-        &self,
         signer: &NcaNodeCert,
         payload_bytes: Vec<u8>,
         policy: KzKeyUsagePolicy,
@@ -230,7 +232,7 @@ impl NcaNodeVerifier {
             });
         }
 
-        let dn_parsed = signer.subject.dn.as_deref().map(parse_nca_subject_dn).unwrap_or_default();
+        let dn_parsed = signer.subject.dn.as_deref().map_or_else(Default::default, parse_nca_subject_dn);
         if dn_parsed.has_conflicting_id {
             return Err(AuthError::KzEdsRejected {
                 code: KzRejectCode::InvalidIinBin,
@@ -323,7 +325,7 @@ impl NcaNodeVerifier {
             body["data"] = serde_json::Value::String(data_b64.to_owned());
         }
         let resp: NcaNodeCmsVerifyResponse = self.post_json_capped("/cms/verify", &body).await?;
-        self.map_cms_response(resp, verified_payload, options.policy, options.revocation_required())
+        Self::map_cms_response(resp, verified_payload, options.policy, options.revocation_required())
     }
 
     async fn verify_xml_single_pass(
@@ -341,7 +343,7 @@ impl NcaNodeVerifier {
             "checkCrl": check_crl,
         });
         let resp: NcaNodeXmlVerifyResponse = self.post_json_capped("/xml/verify", &body).await?;
-        self.map_xml_response(resp, signed_xml.as_bytes().to_vec(), policy, revocation_required)
+        Self::map_xml_response(resp, signed_xml.as_bytes().to_vec(), policy, revocation_required)
     }
 }
 
@@ -502,7 +504,7 @@ fn revocation_check_array(check_ocsp: bool, check_crl: bool) -> Vec<&'static str
     v
 }
 
-/// Wire mirror of NCANode v3 `POST /cms/verify` response (`openapi.yml` `CmsVerificationResponse`).
+/// Wire mirror of `NCANode` v3 `POST /cms/verify` response (`openapi.yml` `CmsVerificationResponse`).
 #[derive(Debug, Deserialize)]
 struct NcaNodeCmsVerifyResponse {
     valid: bool,
@@ -512,7 +514,7 @@ struct NcaNodeCmsVerifyResponse {
     signers: Vec<NcaNodeCmsSigner>,
 }
 
-/// Wire mirror of NCANode v3 `POST /xml/verify` response (`openapi.yml` `XmlVerificationResponse`):
+/// Wire mirror of `NCANode` v3 `POST /xml/verify` response (`openapi.yml` `XmlVerificationResponse`):
 /// `signers` is directly `CertificateInfo[]` without a `certificates` wrapper.
 #[derive(Debug, Deserialize)]
 struct NcaNodeXmlVerifyResponse {
@@ -544,7 +546,7 @@ struct NcaNodeCert {
     not_before: Option<serde_json::Value>,
     #[serde(default)]
     not_after: Option<serde_json::Value>,
-    /// Official NCANode v3 field: `"AUTH"` or `"SIGN"`.
+    /// Official `NCANode` v3 field: `"AUTH"` or `"SIGN"`.
     #[serde(default)]
     key_usage: Option<String>,
     subject: NcaNodeSubject,
@@ -597,7 +599,7 @@ fn parse_ascii_i64(s: &str) -> Option<i64> {
     s.parse().ok()
 }
 
-/// Parses NCANode `notBefore`/`notAfter` values represented as Unix seconds, Unix milliseconds,
+/// Parses `NCANode` `notBefore`/`notAfter` values represented as Unix seconds, Unix milliseconds,
 /// or ISO-8601 strings with explicit timezone (e.g. `"2025-01-15T10:30:00Z"` or `"2025-01-15T15:30:00+05:00"`).
 fn parse_ncanode_timestamp(val: &serde_json::Value) -> Option<i64> {
     if let Some(n) = val.as_i64() {
@@ -665,6 +667,7 @@ fn parse_ncanode_timestamp(val: &serde_json::Value) -> Option<i64> {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "unit test assertions")]
 mod tests {
     use super::*;
 
@@ -699,14 +702,16 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "comprehensive fail-closed test matrix for NCANode CMS responses")]
     fn ncanode_fails_closed_on_timestamps_status_chain_and_key_usage() {
-        let verifier = NcaNodeVerifier::new(NcaNodeConfig::new("http://127.0.0.1:14579")).unwrap();
+        let _verifier = NcaNodeVerifier::new(NcaNodeConfig::new("http://127.0.0.1:14579")).unwrap();
 
         let valid = make_cms_response(
             Some(serde_json::json!("2025-01-15T10:30:00Z")),
             Some(serde_json::json!("2030-01-15T10:30:00Z")),
         );
-        let cert = verifier.map_cms_response(valid, b"challenge".to_vec(), KzKeyUsagePolicy::AuthOnly, true).unwrap();
+        let cert =
+            NcaNodeVerifier::map_cms_response(valid, b"challenge".to_vec(), KzKeyUsagePolicy::AuthOnly, true).unwrap();
         assert_eq!(cert.not_before, 1_736_937_000);
         assert_eq!(cert.not_after, 1_894_703_400);
 
@@ -740,9 +745,13 @@ mod tests {
             ),
             ("null_not_after", Some(serde_json::json!(1_736_937_000)), Some(serde_json::Value::Null)),
         ] {
-            let err = verifier
-                .map_cms_response(make_cms_response(nb, na), b"challenge".to_vec(), KzKeyUsagePolicy::AuthOnly, true)
-                .unwrap_err();
+            let err = NcaNodeVerifier::map_cms_response(
+                make_cms_response(nb, na),
+                b"challenge".to_vec(),
+                KzKeyUsagePolicy::AuthOnly,
+                true,
+            )
+            .unwrap_err();
             assert!(
                 matches!(err, AuthError::KzEdsRejected { code: KzRejectCode::CertificateExpired, .. }),
                 "case {label} must fail closed with CertificateExpired, got {err:?}"
@@ -760,7 +769,8 @@ mod tests {
         bad_status.signers[0].status = Some("INVALID".into());
         bad_status.signers[0].sub_indication = Some("REVOKED".into());
         let st_err =
-            verifier.map_cms_response(bad_status, b"challenge".to_vec(), KzKeyUsagePolicy::AuthOnly, true).unwrap_err();
+            NcaNodeVerifier::map_cms_response(bad_status, b"challenge".to_vec(), KzKeyUsagePolicy::AuthOnly, true)
+                .unwrap_err();
         assert!(matches!(st_err, AuthError::KzEdsRejected { code: KzRejectCode::CertificateRevoked, .. }));
 
         // Invalid intermediate CA in chain (certificates[1].valid == false) MUST fail closed.
@@ -785,21 +795,21 @@ mod tests {
             revocations: None,
         });
         let chain_err =
-            verifier.map_cms_response(bad_chain, b"challenge".to_vec(), KzKeyUsagePolicy::AuthOnly, true).unwrap_err();
+            NcaNodeVerifier::map_cms_response(bad_chain, b"challenge".to_vec(), KzKeyUsagePolicy::AuthOnly, true)
+                .unwrap_err();
         assert!(matches!(chain_err, AuthError::KzEdsRejected { code: KzRejectCode::UntrustedChain, .. }));
 
         // Policy enforcement: AUTH cert rejected under SignOnly.
-        let auth_as_sign = verifier
-            .map_cms_response(
-                make_cms_response(
-                    Some(serde_json::json!("2025-01-15T10:30:00Z")),
-                    Some(serde_json::json!("2030-01-15T10:30:00Z")),
-                ),
-                b"challenge".to_vec(),
-                KzKeyUsagePolicy::SignOnly,
-                true,
-            )
-            .unwrap_err();
+        let auth_as_sign = NcaNodeVerifier::map_cms_response(
+            make_cms_response(
+                Some(serde_json::json!("2025-01-15T10:30:00Z")),
+                Some(serde_json::json!("2030-01-15T10:30:00Z")),
+            ),
+            b"challenge".to_vec(),
+            KzKeyUsagePolicy::SignOnly,
+            true,
+        )
+        .unwrap_err();
         assert!(matches!(auth_as_sign, AuthError::KzEdsRejected { code: KzRejectCode::InvalidKeyUsage, .. }));
 
         // Empty/whitespace strings ("") in iin/bin/commonName/organization MUST fall back to DN!
@@ -815,7 +825,8 @@ mod tests {
             bin: Some(" ".into()),
         };
         let fallback_cert =
-            verifier.map_cms_response(empty_fields, b"challenge".to_vec(), KzKeyUsagePolicy::AuthOnly, true).unwrap();
+            NcaNodeVerifier::map_cms_response(empty_fields, b"challenge".to_vec(), KzKeyUsagePolicy::AuthOnly, true)
+                .unwrap();
         assert_eq!(fallback_cert.iin, "900101300123");
         assert_eq!(fallback_cert.bin.as_deref(), Some("240540001234"));
         assert_eq!(fallback_cert.full_name, "ИВАНОВ ИВАН");

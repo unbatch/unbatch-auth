@@ -62,7 +62,7 @@ impl fmt::Display for TokenEndpointAuthMethod {
     }
 }
 
-/// Configuration for an OpenID Connect Relying Party provider.
+/// Configuration for an `OpenID` Connect Relying Party provider.
 #[non_exhaustive]
 #[derive(Clone)]
 pub struct OidcProviderConfig {
@@ -97,11 +97,11 @@ pub struct OidcProviderConfig {
     pub clock_skew_secs: u64,
     /// Challenge TTL in seconds for `state`/PKCE/`nonce` (default 600s).
     pub challenge_ttl_secs: i64,
-    /// Minimum seconds between JWKS refresh attempts on unknown `kid` (DoS protection).
+    /// Minimum seconds between JWKS refresh attempts on unknown `kid` (`DoS` protection).
     pub jwks_refresh_cooldown_secs: i64,
     /// TTL in seconds for cached OIDC discovery metadata (default 3600s).
     pub discovery_ttl_secs: i64,
-    /// TTL in seconds for cached JWKS keys so revoked/rotated IdP keys expire promptly (default 3600s).
+    /// TTL in seconds for cached JWKS keys so revoked/rotated `IdP` keys expire promptly (default 3600s).
     pub jwks_ttl_secs: i64,
     /// Optional explicit RP-Initiated Logout endpoint overriding discovered `end_session_endpoint`.
     pub end_session_endpoint_override: Option<String>,
@@ -346,6 +346,10 @@ async fn read_capped_body(mut resp: reqwest::Response, max_bytes: usize, label: 
 }
 
 impl OidcProvider {
+    /// Creates a new OIDC provider, validating URLs and building its HTTP client.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Config`] if the provider configuration, URLs, or custom CA PEM are invalid.
     pub fn new(mut config: OidcProviderConfig) -> Result<Self, AuthError> {
         if config.name.is_empty() || config.name != config.name.trim() || config.name.chars().any(char::is_control) {
             return Err(AuthError::config(
@@ -358,8 +362,8 @@ impl OidcProvider {
         if config.challenge_ttl_secs < 1 {
             return Err(AuthError::config("OIDC challenge_ttl_secs must be >= 1"));
         }
-        config.issuer_url = config.issuer_url.trim().to_owned();
-        config.redirect_uri = config.redirect_uri.trim().to_owned();
+        config.issuer_url = String::from(config.issuer_url.trim());
+        config.redirect_uri = String::from(config.redirect_uri.trim());
         config.end_session_endpoint_override =
             config.end_session_endpoint_override.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         validate_oidc_url(&config.issuer_url, config.allow_insecure_http, "issuer_url", true)?;
@@ -384,6 +388,9 @@ impl OidcProvider {
 
     /// Executes a live OIDC Discovery and JWKS probe (bypassing the local cache, validating issuer,
     /// HTTPS endpoints, and live `jwks_uri` reachability) and returns metadata + latency.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::ProviderUnavailable`] if discovery or JWKS retrieval or validation fails.
     pub async fn probe(&self) -> Result<OidcProbeResult, AuthError> {
         let started = std::time::Instant::now();
         let doc = self.fetch_discovery_live().await?;
@@ -460,6 +467,9 @@ impl OidcProvider {
     }
 
     /// Fetches or returns the cached OIDC discovery document (with TTL + singleflight refresh).
+    ///
+    /// # Errors
+    /// Returns [`AuthError::ProviderUnavailable`] if live discovery fetch or validation fails.
     pub async fn discovery(&self) -> Result<OidcDiscoveryDocument, AuthError> {
         let now = now_unix_secs();
         let ttl = self.config.discovery_ttl_secs.max(1);
@@ -491,6 +501,9 @@ impl OidcProvider {
     }
 
     /// Starts the Authorization Code + PKCE (`S256`) + `state` + `nonce` flow.
+    ///
+    /// # Errors
+    /// Returns [`AuthError`] if discovery fails, the challenge cannot be persisted, or the authorization URL is invalid.
     pub async fn start_login(
         &self,
         challenges: &dyn ChallengeStore,
@@ -539,12 +552,21 @@ impl OidcProvider {
 
     /// Completes the OIDC callback: atomically consumes provider-scoped hashed `state`,
     /// exchanges `code` + PKCE `code_verifier`, and strictly verifies the ID token.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::InvalidChallenge`] if `state` is missing/invalid, [`AuthError::InvalidCredentials`]
+    /// if token exchange or ID token verification fails, or [`AuthError::ProviderUnavailable`] on upstream failure.
     pub async fn complete_callback(
         &self,
         challenges: &dyn ChallengeStore,
         code: &str,
         state: &str,
     ) -> Result<OidcVerifiedIdentity, AuthError> {
+        #[derive(Deserialize)]
+        struct TokenResponse {
+            id_token: Option<String>,
+        }
+
         if code.trim().is_empty() || state.trim().is_empty() {
             return Err(AuthError::InvalidChallenge);
         }
@@ -591,11 +613,6 @@ impl OidcProvider {
 
         let form_pairs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
-        #[derive(Deserialize)]
-        struct TokenResponse {
-            id_token: Option<String>,
-        }
-
         let resp = req
             .form(&form_pairs)
             .send()
@@ -627,6 +644,9 @@ impl OidcProvider {
 
     /// Builds an RP-Initiated Logout URL using `end_session_endpoint_override` if configured,
     /// otherwise falling back to the provider's discovered `end_session_endpoint`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::ProviderUnavailable`] if discovery fails or the logout endpoint URL is invalid.
     pub async fn build_logout_url(
         &self,
         id_token_hint: Option<&str>,
@@ -662,6 +682,10 @@ impl OidcProvider {
     /// - Rejects `alg: "none"`, all symmetric `HS*` algorithms, and non-approved curves.
     /// - Permits ONLY `RS256`, `ES256` (P-256), and `EdDSA` (Ed25519).
     /// - Validates `iss` (exact string), `aud`, `azp` (mandatory on multi-`aud`), `exp`, `iat`, `nbf`, and `nonce`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::InvalidCredentials`] if signature or claim validation fails, or
+    /// [`AuthError::ProviderUnavailable`] if JWKS retrieval fails.
     pub async fn verify_id_token(
         &self,
         doc: &OidcDiscoveryDocument,
@@ -868,7 +892,7 @@ impl OidcProvider {
 
 /// Parses a JWKS JSON payload per-key (RFC 7517 §5), skipping unsupported/encryption keys
 /// (such as `RSA-OAEP-512`, `ECDH-ES`, `X25519` emitted by Keycloak 22+, Entra ID, and Okta)
-/// instead of failing the entire JwkSet deserialization.
+/// instead of failing the entire `JwkSet` deserialization.
 fn parse_jwks_resilient(raw: &[u8]) -> Result<Vec<Jwk>, AuthError> {
     #[derive(Deserialize)]
     struct RawJwkSet {
@@ -933,6 +957,7 @@ fn decoding_key_from_jwk(jwk: &Jwk, alg: Algorithm) -> Result<DecodingKey, AuthE
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used, reason = "unit test assertions")]
 mod tests {
     use super::*;
 

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::crypto::now_unix_secs;
@@ -74,9 +74,25 @@ impl SessionCache {
         }
     }
 
+    /// Acquires the inner lock, recovering fail-closed from a poisoned mutex by discarding all
+    /// potentially inconsistent entries, resetting the LRU queue, and clearing the poison flag.
+    fn lock_or_recover(&self) -> MutexGuard<'_, CacheInner> {
+        match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                guard.entries.clear();
+                guard.order.clear();
+                self.inner.clear_poison();
+                tracing::warn!("SessionCache mutex was poisoned; cleared stale entries and recovered");
+                guard
+            }
+        }
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+        self.lock_or_recover().entries.len()
     }
 
     #[must_use]
@@ -90,9 +106,7 @@ impl SessionCache {
     pub fn get(&self, token_hash: &str) -> Option<CachedSession> {
         let now_inst = Instant::now();
         let now_unix = now_unix_secs();
-        let Ok(mut inner) = self.inner.lock() else {
-            return None;
-        };
+        let mut inner = self.lock_or_recover();
         let valid = match inner.entries.get(token_hash) {
             Some(entry) if now_inst < entry.cached_until && entry.value.session.is_active_at(now_unix) => true,
             Some(_) => {
@@ -141,9 +155,7 @@ impl SessionCache {
             return;
         }
 
-        let Ok(mut inner) = self.inner.lock() else {
-            return;
-        };
+        let mut inner = self.lock_or_recover();
         inner.next_seq = inner.next_seq.wrapping_add(1);
         let seq = inner.next_seq;
         let key = session.token_hash.clone();
@@ -166,35 +178,32 @@ impl SessionCache {
 
     /// Evicts a single cached session by `token_hash` (SHA-256 hex).
     pub fn invalidate_token(&self, token_hash: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.entries.remove(token_hash);
-        }
+        let mut inner = self.lock_or_recover();
+        inner.entries.remove(token_hash);
     }
 
     /// Evicts a single cached session by `session_id`.
     pub fn invalidate_session_id(&self, session_id: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.entries.retain(|_, e| e.value.session.session_id != session_id);
-        }
+        let mut inner = self.lock_or_recover();
+        inner.entries.retain(|_, e| e.value.session.session_id != session_id);
     }
 
     /// Evicts all cached sessions belonging to `user_id`.
     pub fn invalidate_user(&self, user_id: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.entries.retain(|_, e| e.value.session.user_id != user_id);
-        }
+        let mut inner = self.lock_or_recover();
+        inner.entries.retain(|_, e| e.value.session.user_id != user_id);
     }
 
     /// Clears all entries from the cache.
     pub fn clear(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.entries.clear();
-            inner.order.clear();
-        }
+        let mut inner = self.lock_or_recover();
+        inner.entries.clear();
+        inner.order.clear();
     }
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "unit test assertions")]
 mod tests {
     use super::*;
     use crate::principal::{Amr, AuthMethod};
@@ -261,5 +270,54 @@ mod tests {
         assert!(short.get("h4").is_some());
         std::thread::sleep(Duration::from_millis(35));
         assert!(short.get("h4").is_none());
+    }
+
+    #[test]
+    fn session_cache_recovers_fail_closed_from_poisoned_mutex() {
+        use std::sync::Arc;
+
+        let cache = Arc::new(SessionCache::new(4, Duration::from_secs(30)));
+        let (s1, p1) = sample_pair("u1", "s1", "h_stale");
+        cache.insert(s1, p1);
+        assert!(cache.get("h_stale").is_some());
+
+        // Poison the inner mutex by panicking while holding the lock.
+        let poisoned_ref = Arc::clone(&cache);
+        let handle = std::thread::spawn(move || {
+            let _guard = poisoned_ref.inner.lock();
+            #[expect(clippy::panic, reason = "deliberately poison mutex to test fail-closed recovery")]
+            {
+                panic!("simulated panic while holding SessionCache lock");
+            }
+        });
+        assert!(handle.join().is_err());
+        assert!(cache.inner.is_poisoned());
+
+        // Fail-closed: stale entries MUST NOT be returned, and poison flag MUST be cleared.
+        assert!(cache.get("h_stale").is_none());
+        assert!(!cache.inner.is_poisoned());
+        assert!(cache.is_empty());
+
+        // Cache MUST remain functional after recovery (not permanently degraded).
+        let (s2, p2) = sample_pair("u2", "s2", "h_fresh");
+        cache.insert(s2, p2);
+        assert!(cache.get("h_fresh").is_some());
+        assert_eq!(cache.len(), 1);
+
+        // Poison again before invalidate_token and verify full fail-closed wipe + recovery.
+        let poisoned_ref2 = Arc::clone(&cache);
+        let handle2 = std::thread::spawn(move || {
+            let _guard = poisoned_ref2.inner.lock();
+            #[expect(clippy::panic, reason = "deliberately poison mutex to test invalidation recovery")]
+            {
+                panic!("simulated panic before invalidate_token");
+            }
+        });
+        assert!(handle2.join().is_err());
+        assert!(cache.inner.is_poisoned());
+        cache.invalidate_token("unrelated");
+        assert!(!cache.inner.is_poisoned());
+        assert!(cache.is_empty());
+        assert!(cache.get("h_fresh").is_none());
     }
 }

@@ -1,4 +1,5 @@
 #![cfg(all(feature = "local", feature = "cef", feature = "axum"))]
+#![expect(clippy::unwrap_used, clippy::expect_used, reason = "integration test assertions")]
 
 use std::sync::Arc;
 
@@ -73,6 +74,7 @@ async fn setup_app() -> (axum::Router, Arc<MemoryAuthStore>, Arc<MemoryAuditSink
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "end-to-end local login, cookie, session, and logout integration test")]
 async fn login_me_logout_and_opaque_token_hash_only_storage() {
     let (app, store, audit) = setup_app().await;
 
@@ -329,6 +331,10 @@ async fn zero_secret_debug_and_file_cef_sink() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "HTTP hardening matrix covering mount prefixes, client IP, CSRF, body limits, and audit"
+)]
 async fn wave3_http_hardening_root_prefix_ip_source_csrf_body_limit_and_audit() {
     use axum::extract::ConnectInfo;
     use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, PRAGMA, REFERER};
@@ -651,6 +657,10 @@ async fn authenticate_session_token_recomputes_expires_at_within_touch_interval_
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end CSRF fail-closed, optional principal 500, refresh, and audit rollback test"
+)]
 async fn csrf_fail_closed_by_default_optional_principal_500_session_refresh_and_audit_rollback() {
     use async_trait::async_trait;
     use axum::Router;
@@ -661,6 +671,40 @@ async fn csrf_fail_closed_by_default_optional_principal_500_session_refresh_and_
         OptionalAuthPrincipal, build_csrf_cookie_header, csrf_middleware, mount_auth_routes,
     };
     use unbatch_auth::{Amr, AuditEvent, AuditSink, AuthError, AuthMethod, RequestContext, SessionRecord};
+
+    struct FailingSessionStore;
+    #[async_trait]
+    impl SessionStore for FailingSessionStore {
+        async fn create_session(&self, _session: SessionRecord) -> Result<(), AuthError> {
+            Err(AuthError::storage("pg down"))
+        }
+        async fn find_by_token_hash(&self, _token_hash: &str) -> Result<Option<SessionRecord>, AuthError> {
+            Err(AuthError::storage("pg down"))
+        }
+        async fn touch_session(&self, _session_id: &str, _last_seen_at: i64, _idle: i64) -> Result<bool, AuthError> {
+            Err(AuthError::storage("pg down"))
+        }
+        async fn revoke_session(&self, _session_id: &str, _revoked_at: i64) -> Result<bool, AuthError> {
+            Err(AuthError::storage("pg down"))
+        }
+        async fn revoke_active_user_session(&self, _sid: &str, _uid: &str, _now: i64) -> Result<bool, AuthError> {
+            Err(AuthError::storage("pg down"))
+        }
+        async fn revoke_all_user_sessions(&self, _user_id: &str, _revoked_at: i64) -> Result<u64, AuthError> {
+            Err(AuthError::storage("pg down"))
+        }
+        async fn purge_expired(&self, _now_unix: i64) -> Result<u64, AuthError> {
+            Err(AuthError::storage("pg down"))
+        }
+    }
+
+    struct FailingAuditSink;
+    #[async_trait]
+    impl AuditSink for FailingAuditSink {
+        async fn emit(&self, _event: AuditEvent) -> Result<(), AuthError> {
+            Err(AuthError::storage("audit disk full"))
+        }
+    }
 
     // 1. Default AuthHttpConfig (empty allowed_origins, allow_any_origin_insecure = false) FAILS CLOSED!
     let (svc, store, _audit) = AuthService::in_memory(AuthConfig::default());
@@ -801,32 +845,6 @@ async fn csrf_fail_closed_by_default_optional_principal_500_session_refresh_and_
     assert!(matches!(replay_rot, Err(AuthError::Unauthorized)));
 
     // 4. OptionalAuthPrincipal returns 500 on Storage outage (never silently degrades to None).
-    struct FailingSessionStore;
-    #[async_trait]
-    impl SessionStore for FailingSessionStore {
-        async fn create_session(&self, _session: SessionRecord) -> Result<(), AuthError> {
-            Err(AuthError::storage("pg down"))
-        }
-        async fn find_by_token_hash(&self, _token_hash: &str) -> Result<Option<SessionRecord>, AuthError> {
-            Err(AuthError::storage("pg down"))
-        }
-        async fn touch_session(&self, _session_id: &str, _last_seen_at: i64, _idle: i64) -> Result<bool, AuthError> {
-            Err(AuthError::storage("pg down"))
-        }
-        async fn revoke_session(&self, _session_id: &str, _revoked_at: i64) -> Result<bool, AuthError> {
-            Err(AuthError::storage("pg down"))
-        }
-        async fn revoke_active_user_session(&self, _sid: &str, _uid: &str, _now: i64) -> Result<bool, AuthError> {
-            Err(AuthError::storage("pg down"))
-        }
-        async fn revoke_all_user_sessions(&self, _user_id: &str, _revoked_at: i64) -> Result<u64, AuthError> {
-            Err(AuthError::storage("pg down"))
-        }
-        async fn purge_expired(&self, _now_unix: i64) -> Result<u64, AuthError> {
-            Err(AuthError::storage("pg down"))
-        }
-    }
-
     let failing_svc = Arc::new(AuthService::new(
         AuthConfig::default(),
         Arc::clone(&store) as Arc<dyn UserStore>,
@@ -907,13 +925,6 @@ async fn csrf_fail_closed_by_default_optional_principal_500_session_refresh_and_
     assert_eq!(csrf_ok.status(), StatusCode::OK);
 
     // 5. Durable audit failure with `require_durable_audit = true` MUST roll back newly created session!
-    struct FailingAuditSink;
-    #[async_trait]
-    impl AuditSink for FailingAuditSink {
-        async fn emit(&self, _event: AuditEvent) -> Result<(), AuthError> {
-            Err(AuthError::storage("audit disk full"))
-        }
-    }
     let audit_store = Arc::new(MemoryAuthStore::new());
     let mut u_aud = UserRecord::new("u-aud", "audit_user", now);
     u_aud.password_hash = Some(hash_password(SecretString::new("Pass!2026#Strong")).await.unwrap());

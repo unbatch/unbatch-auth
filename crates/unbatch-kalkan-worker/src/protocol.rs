@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const IPC_PROTOCOL_VERSION: u8 = 1;
 /// Hard wire limit on IPC request/response frames (2 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 2 * 1024 * 1024;
-/// Cap initial frame read pre-allocation to 64 KiB (prevents 4-byte -> 2 MiB RAM amplification DoS).
+/// Cap initial frame read pre-allocation to 64 KiB (prevents 4-byte -> 2 MiB RAM amplification `DoS`).
 const INITIAL_READ_CAP_BYTES: usize = 64 * 1024;
 
 fn default_wire_version() -> u8 {
@@ -233,6 +233,7 @@ pub async fn write_response<W: AsyncWrite + Unpin>(writer: &mut W, resp: &Worker
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "unit test assertions")]
 mod tests {
     use super::*;
 

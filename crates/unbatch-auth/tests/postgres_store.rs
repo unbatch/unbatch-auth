@@ -1,4 +1,5 @@
 #![cfg(feature = "postgres")]
+#![expect(clippy::unwrap_used, clippy::expect_used, reason = "integration test assertions")]
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,6 +31,7 @@ fn migration_sql_is_product_and_country_agnostic() {
 
 #[tokio::test]
 #[ignore = "requires live PostgreSQL instance via TEST_DATABASE_URL"]
+#[expect(clippy::too_many_lines, reason = "end-to-end live PostgreSQL store roundtrip test")]
 async fn live_postgres_store_roundtrip_and_atomic_challenge_consume() {
     let url = std::env::var("TEST_DATABASE_URL").expect("set TEST_DATABASE_URL to run live PG tests");
     let store = PgAuthStore::connect(&url, false, None, 4).unwrap();

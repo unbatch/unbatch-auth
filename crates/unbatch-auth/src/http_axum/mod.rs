@@ -248,9 +248,9 @@ impl From<AuthError> for AuthHttpError {
     }
 }
 
-fn problem_response(problem: ProblemDetails) -> Response {
+fn problem_response(problem: &ProblemDetails) -> Response {
     let status = StatusCode::from_u16(problem.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let body = serde_json::to_string(&problem).unwrap_or_else(|_| {
+    let body = serde_json::to_string(problem).unwrap_or_else(|_| {
         r#"{"type":"urn:unbatch:auth:internal-error","title":"Internal error","status":500,"detail":"error"}"#
             .to_owned()
     });
@@ -266,7 +266,7 @@ fn problem_response(problem: ProblemDetails) -> Response {
 
 impl IntoResponse for AuthHttpError {
     fn into_response(self) -> Response {
-        problem_response(self.0.to_problem_details())
+        problem_response(&self.0.to_problem_details())
     }
 }
 
@@ -280,7 +280,7 @@ impl IntoResponse for AuthHttpError {
     feature = "api-tokens"
 ))]
 fn bad_request_response(detail: impl Into<String>) -> Response {
-    problem_response(ProblemDetails {
+    problem_response(&ProblemDetails {
         problem_type: "urn:unbatch:auth:bad-request".into(),
         title: "Bad request".into(),
         status: 400,
@@ -294,9 +294,9 @@ fn bad_request_response(detail: impl Into<String>) -> Response {
 /// Maps Axum `JsonRejection` to RFC 7807 `ProblemDetails`, preserving `413 Payload Too Large`
 /// when `DefaultBodyLimit` rejects an oversized body.
 #[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "kz", feature = "api-tokens"))]
-fn json_rejection_response(rej: JsonRejection, malformed_detail: &str) -> Response {
+fn json_rejection_response(rej: &JsonRejection, malformed_detail: &str) -> Response {
     if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        problem_response(ProblemDetails {
+        problem_response(&ProblemDetails {
             problem_type: "urn:unbatch:auth:payload-too-large".into(),
             title: "Payload too large".into(),
             status: 413,
@@ -317,9 +317,12 @@ struct PeerIp(Option<IpAddr>);
 impl<S: Send + Sync> FromRequestParts<S> for PeerIp {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+    fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
         let ip = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip());
-        Ok(PeerIp(ip))
+        std::future::ready(Ok(PeerIp(ip)))
     }
 }
 
@@ -537,6 +540,9 @@ pub fn auth_router(state: AuthHttpState) -> Router {
 ///
 /// Safe methods (`GET`, `HEAD`, `OPTIONS`) pass through untouched. Requests carrying
 /// `Authorization: Bearer <token>` bypass browser CSRF checks.
+///
+/// # Errors
+/// Returns [`AuthHttpError`] wrapping [`AuthError::Forbidden`] if CSRF origin or header checks fail.
 pub async fn csrf_middleware<S>(State(state): State<S>, request: Request, next: Next) -> Result<Response, AuthHttpError>
 where
     AuthHttpState: FromRef<S>,
@@ -552,6 +558,9 @@ where
 
 /// Builds a JS-readable double-submit CSRF cookie header (`HttpOnly = false`) matching
 /// [`AuthHttpConfig::csrf_cookie_name`] and the session cookie's security attributes.
+///
+/// # Errors
+/// Returns [`AuthError::Config`] if the formatted `Set-Cookie` header value is invalid.
 pub fn build_csrf_cookie_header(
     service: &AuthService,
     http_cfg: &AuthHttpConfig,
@@ -574,6 +583,9 @@ pub fn build_csrf_cookie_header(
 }
 
 /// Builds a `Set-Cookie` header that clears the double-submit CSRF cookie (`Max-Age=0`).
+///
+/// # Errors
+/// Returns [`AuthError::Config`] if the formatted `Set-Cookie` header value is invalid.
 pub fn build_clear_csrf_cookie_header(
     service: &AuthService,
     http_cfg: &AuthHttpConfig,
@@ -644,6 +656,9 @@ fn normalize_origin(raw: &str) -> String {
 ///    If `allowed_origins` is empty, this check FAILS CLOSED unless `allow_any_origin_insecure` is `true`.
 /// 3. If `require_csrf_header` is true, either `X-Requested-With` header is present OR `X-CSRF-Token` matches the
 ///    double-submit CSRF cookie in constant time.
+///
+/// # Errors
+/// Returns [`AuthError::Forbidden`] if origin or CSRF token checks fail.
 pub fn verify_csrf(headers: &HeaderMap, cfg: &AuthHttpConfig) -> Result<(), AuthError> {
     verify_csrf_inner(headers, cfg, true)
 }
@@ -759,6 +774,9 @@ fn cookie_same_site(mode: CookieSameSite) -> SameSite {
 }
 
 /// Builds the `HttpOnly` session cookie `Set-Cookie` header matching [`crate::SessionConfig`].
+///
+/// # Errors
+/// Returns [`AuthError::Config`] if the formatted `Set-Cookie` header value is invalid.
 pub fn build_session_cookie_header(service: &AuthService, token: &str) -> Result<HeaderValue, AuthError> {
     let cfg = &service.config().session;
     let max_age = cfg.absolute_timeout_secs.max(0);
@@ -776,6 +794,9 @@ pub fn build_session_cookie_header(service: &AuthService, token: &str) -> Result
 }
 
 /// Builds a `Set-Cookie` header that clears the session cookie (`Max-Age=0`).
+///
+/// # Errors
+/// Returns [`AuthError::Config`] if the formatted `Set-Cookie` header value is invalid.
 pub fn build_clear_session_cookie_header(service: &AuthService) -> Result<HeaderValue, AuthError> {
     let cfg = &service.config().session;
     let mut builder = Cookie::build((cfg.cookie_name.clone(), String::new()))
@@ -1015,7 +1036,7 @@ where
     }
     let Json(body) = match body_res {
         Ok(b) => b,
-        Err(rej) => return json_rejection_response(rej, "Malformed JSON login payload"),
+        Err(rej) => return json_rejection_response(&rej, "Malformed JSON login payload"),
     };
     if body.username.len() > MAX_USERNAME_BYTES || body.password.len() > MAX_PASSWORD_BYTES {
         return bad_request_response("Login field exceeds maximum allowed length");
@@ -1030,11 +1051,11 @@ where
         #[cfg(feature = "local")]
         Some("local") => {
             // Break-glass local login MUST NOT depend on dynamic OIDC/LDAP resolvers.
-            if !auth_state.service.active_providers().local {
+            if auth_state.service.active_providers().local {
+                auth_state.service.login_local_inner(&body.username, password, &ctx, now).await
+            } else {
                 emit_access_denied(&auth_state.service, &ctx, "local_provider_disabled").await;
                 Err(AuthError::Forbidden("local login provider is disabled".into()))
-            } else {
-                auth_state.service.login_local_inner(&body.username, password, &ctx, now).await
             }
         }
         #[cfg(feature = "ldap")]
@@ -1078,11 +1099,11 @@ where
             }
             #[cfg(all(feature = "local", not(feature = "ldap")))]
             {
-                if !auth_state.service.active_providers().local {
+                if auth_state.service.active_providers().local {
+                    auth_state.service.login_local_inner(&body.username, password, &ctx, now).await
+                } else {
                     emit_access_denied(&auth_state.service, &ctx, "local_provider_disabled").await;
                     Err(AuthError::Forbidden("local login provider is disabled".into()))
-                } else {
-                    auth_state.service.login_local_inner(&body.username, password, &ctx, now).await
                 }
             }
             #[cfg(all(feature = "ldap", not(feature = "local")))]
@@ -1140,7 +1161,7 @@ where
     };
     let Json(body) = match body_res {
         Ok(b) => b,
-        Err(rej) => return json_rejection_response(rej, "Malformed JSON password change payload"),
+        Err(rej) => return json_rejection_response(&rej, "Malformed JSON password change payload"),
     };
     if body.current_password.len() > MAX_PASSWORD_BYTES || body.new_password.len() > MAX_PASSWORD_BYTES {
         return bad_request_response("Password field exceeds maximum allowed length");
@@ -1211,7 +1232,7 @@ where
     }
     let Json(body) = match body_res {
         Ok(b) => b,
-        Err(rej) => return json_rejection_response(rej, "Malformed JSON MFA payload"),
+        Err(rej) => return json_rejection_response(&rej, "Malformed JSON MFA payload"),
     };
     let cookie_token = extract_cookie_value(&headers, &auth_state.http_config.oidc_mfa_cookie_name);
     let had_mfa_cookie = cookie_token.is_some();
@@ -1314,7 +1335,7 @@ where
     };
     let Json(body) = match body_res {
         Ok(b) => b,
-        Err(rej) => return json_rejection_response(rej, "Malformed JSON MFA confirm payload"),
+        Err(rej) => return json_rejection_response(&rej, "Malformed JSON MFA confirm payload"),
     };
     if body.code.len() > MAX_MFA_CODE_BYTES {
         return bad_request_response("MFA code exceeds maximum allowed length");
@@ -1359,7 +1380,7 @@ where
     };
     let Json(body) = match body_res {
         Ok(b) => b,
-        Err(rej) => return json_rejection_response(rej, "Malformed JSON MFA disable payload"),
+        Err(rej) => return json_rejection_response(&rej, "Malformed JSON MFA disable payload"),
     };
     if body.password.as_ref().is_some_and(|p| p.len() > MAX_PASSWORD_BYTES)
         || body.code.as_ref().is_some_and(|c| c.len() > MAX_MFA_CODE_BYTES)
@@ -1429,7 +1450,7 @@ where
     };
     let Json(body) = match body_res {
         Ok(b) => b,
-        Err(rej) => return json_rejection_response(rej, "Malformed JSON API token create payload"),
+        Err(rej) => return json_rejection_response(&rej, "Malformed JSON API token create payload"),
     };
     match auth_state.service.create_api_token(&principal, &body.name, body.scopes, body.expires_at, &ctx).await {
         Ok(issued) => (
@@ -1462,7 +1483,7 @@ where
     };
     match auth_state.service.revoke_api_token(&principal, &id, false, &ctx).await {
         Ok(Some(summary)) => Json(summary).into_response(),
-        Ok(None) => problem_response(ProblemDetails {
+        Ok(None) => problem_response(&ProblemDetails {
             problem_type: "urn:unbatch:auth:not-found".into(),
             title: "Not found".into(),
             status: 404,
@@ -1529,6 +1550,9 @@ fn oidc_error_response(http_cfg: &AuthHttpConfig, err: AuthError) -> Response {
 }
 
 /// Builds the `HttpOnly` OIDC browser state-binding `Set-Cookie` header.
+///
+/// # Errors
+/// Returns [`AuthError::Config`] if the formatted `Set-Cookie` header value is invalid.
 #[cfg(feature = "oidc")]
 pub fn build_oidc_state_cookie_header(
     service: &AuthService,
@@ -1548,6 +1572,9 @@ pub fn build_oidc_state_cookie_header(
 }
 
 /// Builds a `Set-Cookie` header that clears the OIDC state-binding cookie (`Max-Age=0`).
+///
+/// # Errors
+/// Returns [`AuthError::Config`] if the formatted `Set-Cookie` header value is invalid.
 #[cfg(feature = "oidc")]
 pub fn build_clear_oidc_state_cookie_header(
     service: &AuthService,
@@ -1608,9 +1635,8 @@ where
         }
         Err(err) => return AuthHttpError(err).into_response(),
     };
-    let Query(query) = match query_res {
-        Ok(q) => q,
-        Err(_) => return bad_request_response("Malformed OIDC start query parameters"),
+    let Ok(Query(query)) = query_res else {
+        return bad_request_response("Malformed OIDC start query parameters");
     };
     // Reject open redirects: allow only safe printable-ASCII relative paths.
     let safe_redirect = query.redirect_to.filter(|r| is_safe_relative_redirect(r));
@@ -1660,6 +1686,10 @@ async fn audit_oidc_failure_logged(
 }
 
 #[cfg(feature = "oidc")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "OIDC callback handler covering error redirect, CSRF binding, MFA, and session cookies"
+)]
 async fn handle_oidc_callback<S>(
     State(state): State<S>,
     PeerIp(peer_ip): PeerIp,
@@ -1687,13 +1717,9 @@ where
         Err(err) => return AuthHttpError(err).into_response(),
     }
 
-    let Query(query) = match query_res {
-        Ok(q) => q,
-        Err(_) => {
-            audit_oidc_failure_logged(&auth_state.service, &provider, "oidc_callback_malformed_query", None, &ctx)
-                .await;
-            return oidc_error_response(&auth_state.http_config, AuthError::InvalidChallenge);
-        }
+    let Ok(Query(query)) = query_res else {
+        audit_oidc_failure_logged(&auth_state.service, &provider, "oidc_callback_malformed_query", None, &ctx).await;
+        return oidc_error_response(&auth_state.http_config, AuthError::InvalidChallenge);
     };
 
     // Gracefully handle standard OIDC / OAuth 2.0 IdP error redirects (`?error=...&error_description=...`).
@@ -1886,7 +1912,7 @@ where
     }
     let Json(body) = match body_res {
         Ok(b) => b,
-        Err(rej) => return json_rejection_response(rej, "Malformed JSON NCALayer verify payload"),
+        Err(rej) => return json_rejection_response(&rej, "Malformed JSON NCALayer verify payload"),
     };
     if body.challenge_id.len() > MAX_TOKEN_FIELD_BYTES {
         return bad_request_response("challenge_id exceeds maximum allowed length");
@@ -1974,7 +2000,7 @@ where
     }
     let Json(body) = match body_res {
         Ok(b) => b,
-        Err(rej) => return json_rejection_response(rej, "Malformed JSON eGov QR sign payload"),
+        Err(rej) => return json_rejection_response(&rej, "Malformed JSON eGov QR sign payload"),
     };
     match auth_state.service.kz_egov_qr_put_data(&id, body, &ctx).await {
         Ok(status) => Json(serde_json::json!({ "status": status })).into_response(),
@@ -2028,7 +2054,7 @@ where
     }
     let Json(body) = match body_res {
         Ok(b) => b,
-        Err(rej) => return json_rejection_response(rej, "Malformed JSON eGov QR exchange payload"),
+        Err(rej) => return json_rejection_response(&rej, "Malformed JSON eGov QR exchange payload"),
     };
     if body.exchange_token.len() > MAX_TOKEN_FIELD_BYTES {
         return bad_request_response("exchange_token exceeds maximum allowed length");

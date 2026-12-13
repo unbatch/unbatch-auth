@@ -13,7 +13,7 @@ use crate::principal::SecretString;
 pub const ARGON2_M_COST_KIB: u32 = 19_456;
 pub const ARGON2_T_COST: u32 = 2;
 pub const ARGON2_P_COST: u32 = 1;
-/// Hard cap on password byte length before Argon2id hashing/verification (prevents CPU/memory DoS).
+/// Hard cap on password byte length before Argon2id hashing/verification (prevents CPU/memory `DoS`).
 pub const MAX_PASSWORD_BYTES: usize = 4096;
 /// Default minimum password length (characters) enforced by [`PasswordPolicy`].
 pub const DEFAULT_MIN_PASSWORD_LEN: usize = 12;
@@ -53,7 +53,10 @@ impl PasswordPolicy {
         self
     }
 
-    /// Validates `password` against this policy, returning [`AuthError::PasswordPolicyViolation`] on failure.
+    /// Validates `password` against this policy.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::PasswordPolicyViolation`] if `password` violates length or whitespace rules.
     pub fn validate(&self, password: &str) -> Result<(), AuthError> {
         let chars = password.chars().count();
         if chars < self.min_len {
@@ -164,6 +167,10 @@ fn dummy_argon2_hash() -> Option<&'static str> {
 ///
 /// The semaphore permit is moved *into* the blocking closure so cancelling the outer future
 /// never releases the memory-budget permit while Argon2id is still executing.
+///
+/// # Errors
+/// Returns [`AuthError::InvalidCredentials`] if `password` exceeds [`MAX_PASSWORD_BYTES`], or
+/// [`AuthError::Storage`] / [`AuthError::Config`] if the hashing worker fails.
 pub async fn hash_password(password: SecretString) -> Result<String, AuthError> {
     if password.len() > MAX_PASSWORD_BYTES {
         return Err(AuthError::InvalidCredentials);
@@ -185,12 +192,18 @@ pub async fn hash_password(password: SecretString) -> Result<String, AuthError> 
 }
 
 /// Validates `password` against `policy` and hashes it with OWASP 2024+ Argon2id.
+///
+/// # Errors
+/// Returns [`AuthError::PasswordPolicyViolation`] if `password` fails `policy`, or an error from [`hash_password`].
 pub async fn hash_password_with_policy(password: SecretString, policy: &PasswordPolicy) -> Result<String, AuthError> {
     policy.validate(password.expose())?;
     hash_password(password).await
 }
 
 /// Verifies a password against an Argon2id PHC hash off the async runtime via cancel-safe bounded `spawn_blocking`.
+///
+/// # Errors
+/// Returns [`AuthError::Storage`] or [`AuthError::Config`] if the Argon2 worker fails to execute.
 pub async fn verify_password(password: SecretString, phc_hash: String) -> Result<bool, AuthError> {
     if password.len() > MAX_PASSWORD_BYTES {
         return Ok(false);
@@ -199,9 +212,8 @@ pub async fn verify_password(password: SecretString, phc_hash: String) -> Result
         ARGON2_SEMAPHORE.acquire().await.map_err(|e| AuthError::storage_with_source("argon2 semaphore closed", e))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let parsed = match PasswordHash::new(&phc_hash) {
-            Ok(h) => h,
-            Err(_) => return Ok(false),
+        let Ok(parsed) = PasswordHash::new(&phc_hash) else {
+            return Ok(false);
         };
         let a2 = argon2_instance()?;
         Ok(a2.verify_password(password.expose().as_bytes(), &parsed).is_ok())
@@ -232,6 +244,7 @@ pub async fn verify_dummy_password(password: SecretString) {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "unit test assertions")]
 mod tests {
     use std::assert_matches;
 

@@ -255,10 +255,6 @@ fn is_safe_audit_metadata_key(lower: &str) -> bool {
 }
 
 fn is_sensitive_audit_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    if is_safe_audit_metadata_key(&lower) {
-        return false;
-    }
     const PATTERNS: &[&str] = &[
         "password",
         "passwd",
@@ -273,6 +269,10 @@ fn is_sensitive_audit_key(key: &str) -> bool {
         "credential",
         "api_key",
     ];
+    let lower = key.to_ascii_lowercase();
+    if is_safe_audit_metadata_key(&lower) {
+        return false;
+    }
     PATTERNS.iter().any(|p| lower.contains(p))
 }
 
@@ -309,7 +309,7 @@ fn strip_url_password(raw: &str) -> String {
 pub fn sanitize_audit_details(details: &mut BTreeMap<String, String>) {
     for (k, v) in details.iter_mut() {
         if is_sensitive_audit_key(k) {
-            *v = "[REDACTED]".to_owned();
+            "[REDACTED]".clone_into(v);
             continue;
         }
         if v.contains("://") {
@@ -357,7 +357,7 @@ impl MemoryAuditSink {
 
     #[must_use]
     pub fn events(&self) -> Vec<AuditEvent> {
-        self.events.lock().map(|g| g.clone()).unwrap_or_default()
+        self.events.lock().map_or_else(|_| Vec::new(), |g| g.clone())
     }
 
     pub fn clear(&self) {
@@ -394,7 +394,7 @@ pub struct AuditDispatcher {
 
 impl fmt::Debug for AuditDispatcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let secondary_count = self.senders.lock().map(|g| g.len()).unwrap_or(0);
+        let secondary_count = self.senders.lock().map_or(0, |g| g.len());
         f.debug_struct("AuditDispatcher")
             .field("has_durable", &self.durable.is_some())
             .field("secondary_sinks", &secondary_count)
@@ -528,6 +528,7 @@ impl AuditSink for AuditDispatcher {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used, reason = "unit test assertions")]
 mod tests {
     use std::assert_matches;
 

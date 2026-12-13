@@ -99,6 +99,10 @@ impl PgAuthStore {
     /// - When `use_tls == false`: rejects `sslmode=require`/`verify-ca`/`verify-full` in the URL.
     /// - Configures pool `wait`/`create`/`recycle` timeouts with `Runtime::Tokio1` and a default
     ///   10s TCP `connect_timeout`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Config`] if the URL or TLS settings are invalid, or [`AuthError::Storage`]
+    /// if constructing the connection pool fails.
     pub fn connect(
         database_url: &str,
         use_tls: bool,
@@ -161,6 +165,9 @@ impl PgAuthStore {
 
     /// Applies the embedded `0001_init_auth.sql` schema migration idempotently inside a
     /// transaction serialized with `pg_advisory_xact_lock` (safe for concurrent replica startups).
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] if acquiring a connection or executing the migration fails.
     pub async fn run_migrations(&self) -> Result<(), AuthError> {
         let mut client = self.pool.get().await.map_err(|e| AuthError::storage_with_source("pg pool error", e))?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
@@ -174,6 +181,9 @@ impl PgAuthStore {
 
     /// Broadcasts a single session-token cache invalidation (`t:<token_hash>`) via `pg_notify`
     /// so sibling HA replicas listening on `channel` evict the entry immediately.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] if acquiring a connection or executing `pg_notify` fails.
     pub async fn notify_invalidate_token(&self, channel: &str, token_hash: &str) -> Result<(), AuthError> {
         let client = self.client().await?;
         let payload = format!("t:{token_hash}");
@@ -183,6 +193,9 @@ impl PgAuthStore {
 
     /// Broadcasts a per-user cache invalidation (`u:<user_id>`) via `pg_notify`
     /// so sibling HA replicas listening on `channel` evict all sessions for `user_id`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] if acquiring a connection or executing `pg_notify` fails.
     pub async fn notify_invalidate_user(&self, channel: &str, user_id: &str) -> Result<(), AuthError> {
         let client = self.client().await?;
         let payload = format!("u:{user_id}");
@@ -192,6 +205,9 @@ impl PgAuthStore {
 
     /// Broadcasts a single session-ID cache invalidation (`s:<session_id>`) via `pg_notify`
     /// so sibling HA replicas listening on `channel` evict the session entry immediately.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] if acquiring a connection or executing `pg_notify` fails.
     pub async fn notify_invalidate_session(&self, channel: &str, session_id: &str) -> Result<(), AuthError> {
         let client = self.client().await?;
         let payload = format!("s:{session_id}");
@@ -228,6 +244,7 @@ const PG_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 /// # Errors
 /// Returns [`AuthError::Config`] if `channel` is not a valid ASCII identifier (`[A-Za-z0-9_]+`)
 /// or if `database_url` / TLS configuration is invalid.
+#[expect(clippy::too_many_lines, reason = "resilient PG LISTEN reconnect, heartbeat, and invalidation loop")]
 pub fn spawn_pg_cache_invalidation_listener(
     database_url: &str,
     use_tls: bool,
@@ -1438,7 +1455,7 @@ impl AuditSink for PgAuthStore {
         let severity = i16::from(event.severity);
         let event_type = event.event_type.event_id();
         let outcome = event.outcome.as_str();
-        let auth_method = event.auth_method.map(|m| m.as_str());
+        let auth_method = event.auth_method.map(crate::principal::AuthMethod::as_str);
         let actor_attrs =
             serde_json::to_value(&event.actor_attributes).map_err(|e| map_json_err("serialize actor_attrs", e))?;
         let details = serde_json::to_value(&event.details).map_err(|e| map_json_err("serialize details", e))?;
@@ -1471,6 +1488,7 @@ impl AuditSink for PgAuthStore {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "unit test assertions")]
 mod tests {
     use std::assert_matches;
 

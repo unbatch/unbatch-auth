@@ -1,4 +1,5 @@
 #![cfg(all(feature = "local", feature = "totp", feature = "axum"))]
+#![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "integration test assertions")]
 
 use std::sync::Arc;
 
@@ -22,6 +23,7 @@ async fn body_str(resp: axum::response::Response) -> String {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "end-to-end TOTP enrollment, replay, and recovery code integration test")]
 async fn totp_two_step_login_replay_rejection_and_recovery_code_single_use() {
     let (svc, store, audit) = AuthService::in_memory(AuthConfig::default());
 

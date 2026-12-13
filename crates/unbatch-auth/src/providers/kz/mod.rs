@@ -221,7 +221,7 @@ impl KzVerifiedCert {
 /// Built-in implementations:
 /// - [`openncalayer::OpenNcaLayerHttpVerifier`] — pure-Rust `OpenNCALayer` (`oncl-server`, Apache-2.0, cross-platform, no proprietary `.so`)
 /// - [`kalkan_ipc::KalkanWorkerVerifier`] — isolated `unbatch-kalkan-worker` over UDS wrapping official `libkalkancryptwr-64.so`
-/// - [`ncanode::NcaNodeVerifier`] — HTTP adapter to an existing local NCANode instance
+/// - [`ncanode::NcaNodeVerifier`] — HTTP adapter to an existing local `NCANode` instance
 /// - `MockKzVerifier` (feature `test-utils` / `#[cfg(test)]`) — deterministic offline verifier for unit/E2E tests
 #[async_trait]
 pub trait KzEdsVerifier: Send + Sync {
@@ -263,7 +263,7 @@ pub struct KzConfig {
     pub origin: String,
     /// Public base URL of this server for eGov Mobile QR callbacks (e.g., `"https://app.example.kz"`).
     pub public_base_url: Option<String>,
-    /// Enable desktop NCALayer / OpenNCALayer login routes (default `true`).
+    /// Enable desktop `NCALayer` / `OpenNCALayer` login routes (default `true`).
     pub enable_ncalayer: bool,
     /// Enable eGov Mobile QR login routes (default `true`).
     pub enable_egov_qr: bool,
@@ -359,6 +359,9 @@ impl KzConfig {
     }
 
     /// Validates that configuration is safe for production (forbids `DisabledForTests`).
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Config`] if any production safety invariant or BIN format check fails.
     pub fn validate_production(&self) -> Result<(), AuthError> {
         if self.origin.trim().is_empty() || self.product.trim().is_empty() {
             return Err(AuthError::config("KZ config requires non-empty product and origin"));
@@ -417,7 +420,12 @@ pub(crate) async fn emit_kz_audit(
 
 /// Enforces all server-side invariants on a [`KzVerifiedCert`] returned by any verifier backend,
 /// binds it to a [`UserRecord`], and emits `AUTH_KZ_EDS_FAIL` to `audit` on rejection.
+///
+/// # Errors
+/// Returns [`AuthError::KzEdsRejected`] if certificate, challenge, BIN, or account checks fail,
+/// or [`AuthError::Storage`] if store or durable audit operations fail.
 #[expect(clippy::too_many_arguments, reason = "KZ EDS certificate validation and user binding boundary")]
+#[expect(clippy::too_many_lines, reason = "end-to-end KZ EDS certificate invariant checks, user binding, and audit")]
 pub async fn validate_verified_cert_and_bind(
     config: &KzConfig,
     users: &dyn UserStore,

@@ -25,7 +25,7 @@ const STATUS_REJECTED: &str = "rejected";
 const VERIFYING_RECLAIM_SECS: i64 = 15;
 
 mod secret_string_serde {
-    use super::*;
+    use super::{Deserialize, Deserializer, SecretString, Serializer};
 
     pub fn serialize<S: Serializer>(val: &SecretString, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(val.expose())
@@ -242,6 +242,9 @@ fn is_pending_or_reclaimable(status: &str, stored: &StoredEgovQrSession, now: i6
 }
 
 /// Initiates an eGov Mobile QR login flow (`POST /auth/kz/egov-qr/init`).
+///
+/// # Errors
+/// Returns [`AuthError::Config`] if `challenge_ttl_secs < 1`, or [`AuthError::Storage`] if persisting the challenge fails.
 pub async fn init_egov_qr(
     config: &KzConfig,
     challenges: &dyn ChallengeStore,
@@ -292,6 +295,10 @@ pub async fn init_egov_qr(
 }
 
 /// Returns eGov Mobile metadata (`GET /auth/kz/egov-qr/{id}/meta`).
+///
+/// # Errors
+/// Returns [`AuthError::InvalidChallenge`] if `session_id` is missing, expired, or no longer pending,
+/// or [`AuthError::Storage`] on store failure.
 pub async fn get_egov_qr_meta(
     config: &KzConfig,
     challenges: &dyn ChallengeStore,
@@ -326,6 +333,10 @@ pub async fn get_egov_qr_meta(
 }
 
 /// Returns the challenge document in eGov Mobile `documentsToSign` format (`GET /auth/kz/egov-qr/{id}/data`).
+///
+/// # Errors
+/// Returns [`AuthError::InvalidChallenge`] if `session_id` is missing, expired, or no longer pending,
+/// or [`AuthError::Storage`] on store failure.
 pub async fn get_egov_qr_data(
     config: &KzConfig,
     challenges: &dyn ChallengeStore,
@@ -363,7 +374,12 @@ pub async fn get_egov_qr_data(
 /// claims after `VERIFYING_RECLAIM_SECS` if an earlier HTTP PUT was cancelled mid-flight),
 /// verifies the CMS, and transitions to `verified` or `rejected` (restoring `pending` on
 /// transient `ProviderUnavailable` errors).
+///
+/// # Errors
+/// Returns [`AuthError::KzEdsRejected`] on malformed input or signature rejection, [`AuthError::InvalidChallenge`]
+/// if the session cannot be claimed, or [`AuthError::ProviderUnavailable`] / [`AuthError::Storage`] on backend failure.
 #[expect(clippy::too_many_arguments, reason = "eGov QR PUT /data verification boundary")]
+#[expect(clippy::too_many_lines, reason = "atomic eGov QR claim, CMS verification, audit, and status transition flow")]
 pub async fn put_egov_qr_data(
     config: &KzConfig,
     verifier: &dyn KzEdsVerifier,
@@ -490,6 +506,9 @@ pub async fn put_egov_qr_data(
 }
 
 /// Polls status of an eGov Mobile QR session (`GET /auth/kz/egov-qr/{id}/status`).
+///
+/// # Errors
+/// Returns [`AuthError::InvalidChallenge`] if the session does not exist or expired, or [`AuthError::Storage`] on store error.
 pub async fn get_egov_qr_status(
     challenges: &dyn ChallengeStore,
     session_id: &str,
@@ -506,6 +525,10 @@ pub async fn get_egov_qr_status(
 /// Atomically exchanges a verified eGov Mobile QR session for a user + cert binding,
 /// verifying the browser-bound `exchange_token` in constant time to prevent session hijacking
 /// and emitting `AUTH_KZ_EDS_FAIL` on invalid token, disabled, or locked account attempts.
+///
+/// # Errors
+/// Returns [`AuthError::InvalidChallenge`] if the session or `exchange_token` is invalid, [`AuthError::KzEdsRejected`]
+/// if the bound user is disabled or locked, or [`AuthError::Storage`] on store/audit failure.
 #[expect(clippy::too_many_arguments, reason = "eGov QR exchange boundary")]
 pub async fn exchange_egov_qr(
     config: &KzConfig,

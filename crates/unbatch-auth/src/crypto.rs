@@ -27,15 +27,19 @@ type HmacSha256 = Hmac<Sha256>;
 /// use unbatch_auth::MasterKey;
 ///
 /// let key = MasterKey::generate();
-/// let ciphertext = key.encrypt_aead(b"totp:v1", b"user-1", b"secret-seed").unwrap();
-/// let plaintext = key.decrypt_aead(b"totp:v1", b"user-1", &ciphertext).unwrap();
+/// let ciphertext = key.encrypt_aead(b"totp:v1", b"user-1", b"secret-seed")?;
+/// let plaintext = key.decrypt_aead(b"totp:v1", b"user-1", &ciphertext)?;
 /// assert_eq!(plaintext.as_slice(), b"secret-seed");
+/// # Ok::<(), unbatch_auth::AuthError>(())
 /// ```
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct MasterKey([u8; 32]);
 
 impl MasterKey {
     /// Creates a `MasterKey` from exactly 32 raw bytes, rejecting an all-zero key.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Config`] if `bytes` is all zeros.
     pub fn try_from_bytes(mut bytes: [u8; 32]) -> Result<Self, AuthError> {
         if bytes.iter().all(|&b| b == 0) {
             bytes.zeroize();
@@ -45,6 +49,9 @@ impl MasterKey {
     }
 
     /// Parses a 64-character hex-encoded 32-byte key (e.g., from `UNBATCH_AUTH_MASTER_KEY`).
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Config`] if `hex_str` is not 64 hex characters or decodes to all zeros.
     pub fn from_hex(hex_str: &str) -> Result<Self, AuthError> {
         let trimmed = hex_str.trim();
         let mut bytes = Zeroizing::new(
@@ -62,6 +69,9 @@ impl MasterKey {
 
     /// Parses a 32-byte master key encoded as either 64 hex characters or standard/URL-safe base64
     /// (with or without `=` padding), rejecting empty or all-zero keys.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Config`] if `raw` is empty, malformed, not 32 bytes, or all zeros.
     pub fn parse(raw: &str) -> Result<Self, AuthError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -102,6 +112,9 @@ impl MasterKey {
     }
 
     /// Derives a domain-separated 32-byte subkey using HKDF-SHA256, wrapped in [`Zeroizing`].
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Config`] if HKDF expansion fails.
     pub fn derive_subkey(&self, info: &[u8]) -> Result<Zeroizing<[u8; 32]>, AuthError> {
         let hk = Hkdf::<Sha256>::new(Some(b"unbatch-auth:v1"), &self.0);
         let mut okm = Zeroizing::new([0u8; 32]);
@@ -112,10 +125,13 @@ impl MasterKey {
     }
 
     /// Computes a domain-separated keyed HMAC-SHA256 hex digest using a derived subkey.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Config`] if subkey derivation or HMAC initialization fails.
     pub fn hmac_sha256_hex(&self, domain_info: &[u8], data: &[u8]) -> Result<String, AuthError> {
         let subkey = self.derive_subkey(domain_info)?;
         let mut mac =
-            <HmacSha256 as Mac>::new_from_slice(&*subkey).map_err(|_| AuthError::config("invalid HMAC subkey"))?;
+            <HmacSha256 as KeyInit>::new_from_slice(&*subkey).map_err(|_| AuthError::config("invalid HMAC subkey"))?;
         mac.update(data);
         Ok(hex::encode(mac.finalize().into_bytes()))
     }
@@ -123,16 +139,19 @@ impl MasterKey {
     /// Encrypts `plaintext` using XChaCha20-Poly1305 with a derived subkey and AAD.
     ///
     /// Output format: `base64(nonce_24 || ciphertext_and_tag)`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Config`] if subkey derivation fails or [`AuthError::Storage`] if AEAD encryption fails.
     pub fn encrypt_aead(&self, domain_info: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<String, AuthError> {
         let subkey = self.derive_subkey(domain_info)?;
         let cipher = XChaCha20Poly1305::new((&*subkey).into());
 
         let mut nonce_bytes = [0u8; 24];
         OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = XNonce::from_slice(&nonce_bytes);
+        let nonce = XNonce::from(nonce_bytes);
 
         let ciphertext = cipher
-            .encrypt(nonce, Payload { msg: plaintext, aad })
+            .encrypt(&nonce, Payload { msg: plaintext, aad })
             .map_err(|_| AuthError::storage("AEAD encryption failed"))?;
 
         let mut combined = Vec::with_capacity(24 + ciphertext.len());
@@ -143,6 +162,10 @@ impl MasterKey {
 
     /// Decrypts a blob produced by [`Self::encrypt_aead`], authenticating `aad`.
     /// Returns plaintext wrapped in [`Zeroizing`] so decrypted secret bytes are scrubbed on drop.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] if `encoded` is corrupt or fails AEAD authentication, or
+    /// [`AuthError::Config`] if subkey derivation fails.
     pub fn decrypt_aead(&self, domain_info: &[u8], aad: &[u8], encoded: &str) -> Result<Zeroizing<Vec<u8>>, AuthError> {
         let raw = BASE64_STD
             .decode(encoded)
@@ -154,9 +177,9 @@ impl MasterKey {
         let subkey = self.derive_subkey(domain_info)?;
         let cipher = XChaCha20Poly1305::new((&*subkey).into());
 
-        let nonce = XNonce::from_slice(nonce_bytes);
+        let nonce = XNonce::try_from(nonce_bytes).map_err(|_| AuthError::storage("corrupt AEAD nonce length"))?;
         cipher
-            .decrypt(nonce, Payload { msg: ciphertext, aad })
+            .decrypt(&nonce, Payload { msg: ciphertext, aad })
             .map(Zeroizing::new)
             .map_err(|_| AuthError::storage("AEAD authentication failed"))
     }
@@ -238,6 +261,7 @@ pub fn now_unix_millis() -> i64 {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "unit test assertions")]
 mod tests {
     use super::*;
 

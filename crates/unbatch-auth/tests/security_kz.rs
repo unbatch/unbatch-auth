@@ -1,4 +1,5 @@
 #![cfg(all(feature = "kz", feature = "cef", feature = "axum"))]
+#![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "integration test assertions")]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -65,6 +66,7 @@ async fn body_str(resp: axum::response::Response) -> String {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "end-to-end NCALayer IIN/BIN and scope integration test")]
 async fn kz_ncalayer_global_vs_opt_in_iin_bin_and_app_access_scope() {
     let iin = valid_iin("90010130012");
     let bin = valid_bin("24054000123");
@@ -292,6 +294,7 @@ async fn kz_all_six_mandatory_negative_security_tests() {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "end-to-end eGov Mobile QR flow and hijack defense test")]
 async fn kz_egov_qr_end_to_end_and_hijack_defense() {
     let iin = valid_iin("91051540023");
     let store = Arc::new(MemoryAuthStore::new());
@@ -451,29 +454,31 @@ async fn kz_egov_qr_end_to_end_and_hijack_defense() {
 fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
     let mut out = vec![tag];
     let len = value.len();
-    if len < 0x80 {
-        out.push(len as u8);
-    } else if len <= 0xff {
-        out.push(0x81);
-        out.push(len as u8);
+    if let Ok(short) = u8::try_from(len) {
+        if short < 0x80 {
+            out.push(short);
+        } else {
+            out.push(0x81);
+            out.push(short);
+        }
     } else {
+        let len16 = u16::try_from(len).unwrap();
         out.push(0x82);
-        out.push((len >> 8) as u8);
-        out.push((len & 0xff) as u8);
+        out.extend_from_slice(&len16.to_be_bytes());
     }
     out.extend_from_slice(value);
     out
 }
 
 fn der_oid(arcs: &[u64]) -> Vec<u8> {
-    let mut body = vec![(arcs[0] * 40 + arcs[1]) as u8];
+    let mut body = vec![u8::try_from(arcs[0] * 40 + arcs[1]).unwrap()];
     for &arc in &arcs[2..] {
         let mut buf = Vec::new();
         let mut v = arc;
-        buf.push((v & 0x7f) as u8);
+        buf.push(u8::try_from(v & 0x7f).unwrap());
         v >>= 7;
         while v > 0 {
-            buf.push(((v & 0x7f) as u8) | 0x80);
+            buf.push(u8::try_from(v & 0x7f).unwrap() | 0x80);
             v >>= 7;
         }
         buf.reverse();
@@ -499,7 +504,7 @@ fn build_synthetic_nca_cert(
     let mut tbs = Vec::new();
     tbs.extend_from_slice(&der_tlv(0xA0, &der_tlv(0x02, &[0x02]))); // v3
     tbs.extend_from_slice(&der_tlv(0x02, serial)); // serial
-    tbs.extend_from_slice(&der_tlv(0x30, &der_oid(&[1, 2, 840, 113549, 1, 1, 11]))); // sigAlg
+    tbs.extend_from_slice(&der_tlv(0x30, &der_oid(&[1, 2, 840, 113_549, 1, 1, 11]))); // sigAlg
     tbs.extend_from_slice(&der_tlv(0x30, &der_rdn(&[2, 5, 4, 3], "NCA RK GOST 2022"))); // issuer
     let mut val = der_tlv(0x17, b"250101000000Z");
     val.extend_from_slice(&der_tlv(0x17, b"300101000000Z"));
@@ -533,7 +538,7 @@ fn build_synthetic_nca_cert(
     tbs.extend_from_slice(&der_tlv(0xA3, &der_tlv(0x30, &exts)));
 
     let mut cert = der_tlv(0x30, &tbs);
-    cert.extend_from_slice(&der_tlv(0x30, &der_oid(&[1, 2, 840, 113549, 1, 1, 11])));
+    cert.extend_from_slice(&der_tlv(0x30, &der_oid(&[1, 2, 840, 113_549, 1, 1, 11])));
     cert.extend_from_slice(&der_tlv(0x03, &[0x00, 0x01]));
     der_tlv(0x30, &cert)
 }
@@ -545,7 +550,7 @@ fn build_synthetic_signer_info_serial(serial: &[u8]) -> Vec<u8> {
     ias.extend_from_slice(&der_tlv(0x02, serial));
     si.extend_from_slice(&der_tlv(0x30, &ias));
     si.extend_from_slice(&der_tlv(0x30, &der_oid(&[2, 16, 840, 1, 101, 3, 4, 2, 1])));
-    si.extend_from_slice(&der_tlv(0x30, &der_oid(&[1, 2, 840, 113549, 1, 1, 11])));
+    si.extend_from_slice(&der_tlv(0x30, &der_oid(&[1, 2, 840, 113_549, 1, 1, 11])));
     si.extend_from_slice(&der_tlv(0x04, &[0x01, 0x02]));
     der_tlv(0x30, &si)
 }
@@ -555,7 +560,7 @@ fn build_synthetic_signer_info_ski(ski: &[u8]) -> Vec<u8> {
     si.extend_from_slice(&der_tlv(0x02, &[0x03]));
     si.extend_from_slice(&der_tlv(0x80, ski));
     si.extend_from_slice(&der_tlv(0x30, &der_oid(&[2, 16, 840, 1, 101, 3, 4, 2, 1])));
-    si.extend_from_slice(&der_tlv(0x30, &der_oid(&[1, 2, 840, 113549, 1, 1, 11])));
+    si.extend_from_slice(&der_tlv(0x30, &der_oid(&[1, 2, 840, 113_549, 1, 1, 11])));
     si.extend_from_slice(&der_tlv(0x04, &[0x01, 0x02]));
     der_tlv(0x30, &si)
 }
@@ -564,7 +569,7 @@ fn build_synthetic_cms_multi(certs: &[&[u8]], signer_infos: &[&[u8]], attached_p
     let mut sd = Vec::new();
     sd.extend_from_slice(&der_tlv(0x02, &[0x01]));
     sd.extend_from_slice(&der_tlv(0x31, &[]));
-    let mut encap = der_oid(&[1, 2, 840, 113549, 1, 7, 1]);
+    let mut encap = der_oid(&[1, 2, 840, 113_549, 1, 7, 1]);
     if let Some(payload) = attached_payload {
         encap.extend_from_slice(&der_tlv(0xA0, &der_tlv(0x04, payload)));
     }
@@ -580,7 +585,7 @@ fn build_synthetic_cms_multi(certs: &[&[u8]], signer_infos: &[&[u8]], attached_p
     }
     sd.extend_from_slice(&der_tlv(0x31, &all_sis));
 
-    let mut ci = der_oid(&[1, 2, 840, 113549, 1, 7, 2]);
+    let mut ci = der_oid(&[1, 2, 840, 113_549, 1, 7, 2]);
     ci.extend_from_slice(&der_tlv(0xA0, &der_tlv(0x30, &sd)));
     BASE64_STD.encode(der_tlv(0x30, &ci))
 }
@@ -593,10 +598,8 @@ fn build_synthetic_nca_cms(iin: &str, bin: Option<&str>, auth_cert: bool, attach
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "end-to-end OpenNCALayer HTTP verifier roundtrip and rejection test")]
 async fn openncalayer_oncl_server_http_verifier_roundtrip_and_rejection() {
-    let iin = valid_iin("90010130012");
-    let bin = valid_bin("24054000123");
-
     #[derive(Clone)]
     struct MockOncl {
         expected_token: String,
@@ -605,6 +608,7 @@ async fn openncalayer_oncl_server_http_verifier_roundtrip_and_rejection() {
         expect_detached: Arc<std::sync::atomic::AtomicBool>,
     }
 
+    #[expect(clippy::too_many_lines, reason = "mock oncl-server handler validating multipart request format")]
     async fn handle_ops(
         State(st): State<MockOncl>,
         headers: HeaderMap,
@@ -738,6 +742,8 @@ async fn openncalayer_oncl_server_http_verifier_roundtrip_and_rejection() {
         )
     }
 
+    let iin = valid_iin("90010130012");
+    let bin = valid_bin("24054000123");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let revoked_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -884,6 +890,7 @@ async fn openncalayer_oncl_server_http_verifier_roundtrip_and_rejection() {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "end-to-end NCANode v3 CMS, XML, and OCSP fallback integration test")]
 async fn ncanode_v3_openapi_cms_attached_replay_defense_xml_and_ocsp_fallback() {
     let iin = valid_iin("90010130012");
     let iin_cms = iin.clone();
@@ -1067,6 +1074,7 @@ async fn kz_bin_is_session_scoped_and_egov_qr_accepts_string_id_and_preserves_pe
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "end-to-end KZ EDS lockout and XMLDSig XSW/DTD rejection test")]
 async fn kz_eds_enforces_locked_until_and_http_verifiers_reject_xmldsig_xsw_and_dtd() {
     let iin = valid_iin("91051540023");
     let store = Arc::new(MemoryAuthStore::new());
@@ -1309,6 +1317,10 @@ async fn egov_qr_multi_poll_uses_dedicated_polling_limiter_without_exhausting_lo
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end NCANode suspended cert, document signing, and step-up toggles test"
+)]
 async fn ncanode_negative_crl_fallback_on_suspended_and_doc_signing_and_step_up_toggles() {
     let iin = valid_iin("90010130012");
     let saw_crl = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1433,8 +1445,20 @@ async fn ncanode_negative_crl_fallback_on_suspended_and_doc_signing_and_step_up_
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end personal cert BIN isolation and eGov QR stale verifying reclaim test"
+)]
 async fn kz_personal_cert_session_refresh_never_leaks_stale_user_bin_and_egov_qr_reclaims_stale_verifying() {
     use async_trait::async_trait;
+
+    struct FailingAuditSink;
+    #[async_trait]
+    impl AuditSink for FailingAuditSink {
+        async fn emit(&self, _event: AuditEvent) -> Result<(), AuthError> {
+            Err(AuthError::storage("audit sink down"))
+        }
+    }
     use unbatch_auth::{AuditEvent, AuditSink, ChallengeStore};
 
     let iin = valid_iin("92031030045");
@@ -1544,13 +1568,6 @@ async fn kz_personal_cert_session_refresh_never_leaks_stale_user_bin_and_egov_qr
 
     // 4. Durable audit failure during `put_egov_qr_data` verifier error MUST restore `pending` immediately
     //    instead of stranding the session in `verifying:*`!
-    struct FailingAuditSink;
-    #[async_trait]
-    impl AuditSink for FailingAuditSink {
-        async fn emit(&self, _event: AuditEvent) -> Result<(), AuthError> {
-            Err(AuthError::storage("audit sink down"))
-        }
-    }
     let dur_store = Arc::new(MemoryAuthStore::new());
     let dur_mock = Arc::new(MockKzVerifier::rejecting(KzRejectCode::InvalidSignature, "bad sig"));
     let dur_svc = AuthService::new(

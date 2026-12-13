@@ -1,4 +1,5 @@
 use std::fmt::{self, Write as _};
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -7,7 +8,6 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::fs::OpenOptions;
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
@@ -348,7 +348,17 @@ impl fmt::Display for FileAuditFormat {
     }
 }
 
-/// Append-only file sink (CEF, Syslog RFC 5424, or JSONL) suitable for Vector / FluentBit collection.
+/// Append-only file sink (CEF, Syslog RFC 5424, or JSONL) suitable for Vector / `FluentBit` collection.
+///
+/// # Rotation trade-off
+///
+/// Each [`AuditSink::emit`] opens the target path in `O_CREAT | O_APPEND` mode, writes and flushes
+/// the formatted line, and closes the descriptor inside a single `tokio::task::spawn_blocking` call
+/// (avoiding multiple blocking-pool hops per event). Deliberately not caching an open file descriptor
+/// preserves seamless compatibility with external `logrotate` rename/create and `copytruncate`
+/// workflows without requiring `SIGHUP` coordination on Unix or holding a locked handle on Windows.
+/// For high-throughput pipelines where per-event open/close latency matters, stream to a local
+/// collector over [`TcpCefSink`] or [`TlsCefSink`].
 #[derive(Debug)]
 pub struct FileAuditSink {
     path: PathBuf,
@@ -375,26 +385,28 @@ impl AuditSink for FileAuditSink {
         };
         line.push('\n');
         let bytes = line.into_bytes();
+        let path = self.path.clone();
         let _guard = self.lock.lock().await;
-        tokio::time::timeout(SIEM_IO_TIMEOUT, async {
-            let mut opts = OpenOptions::new();
-            opts.create(true).append(true);
-            #[cfg(unix)]
-            {
-                opts.mode(0o600);
-            }
-            let mut file = opts
-                .open(&self.path)
-                .await
-                .map_err(|e| AuthError::storage_with_source("failed to open audit file", e))?;
-            file.write_all(&bytes)
-                .await
-                .map_err(|e| AuthError::storage_with_source("failed to write audit line", e))?;
-            file.flush().await.map_err(|e| AuthError::storage_with_source("failed to flush audit file", e))?;
-            Ok::<(), AuthError>(())
-        })
+        tokio::time::timeout(
+            SIEM_IO_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                let mut opts = std::fs::OpenOptions::new();
+                opts.create(true).append(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    opts.mode(0o600);
+                }
+                let mut file =
+                    opts.open(&path).map_err(|e| AuthError::storage_with_source("failed to open audit file", e))?;
+                file.write_all(&bytes).map_err(|e| AuthError::storage_with_source("failed to write audit line", e))?;
+                file.flush().map_err(|e| AuthError::storage_with_source("failed to flush audit file", e))?;
+                Ok::<(), AuthError>(())
+            }),
+        )
         .await
-        .map_err(|_| AuthError::storage("audit file write timed out"))??;
+        .map_err(|_| AuthError::storage("audit file write timed out"))?
+        .map_err(|e| AuthError::storage_with_source("audit file writer task failed", e))??;
         Ok(())
     }
 }
@@ -439,14 +451,12 @@ impl AuditSink for UdpCefSink {
             if target_addr.is_ipv6() { (&self.socket_v6, "[::]:0") } else { (&self.socket_v4, "0.0.0.0:0") };
 
         let mut guard = slot.lock().await;
-        let socket = match guard.as_ref() {
-            Some(s) => s,
-            None => {
-                let sock = UdpSocket::bind(bind_addr)
-                    .await
-                    .map_err(|e| AuthError::storage_with_source("udp bind failed", e))?;
-                guard.insert(sock)
-            }
+        let socket = if let Some(s) = guard.as_ref() {
+            s
+        } else {
+            let sock =
+                UdpSocket::bind(bind_addr).await.map_err(|e| AuthError::storage_with_source("udp bind failed", e))?;
+            guard.insert(sock)
         };
         let res = tokio::time::timeout(SIEM_IO_TIMEOUT, socket.send_to(msg.as_bytes(), target_addr)).await;
         match res {
@@ -605,6 +615,10 @@ impl fmt::Debug for TlsCefSink {
 }
 
 impl TlsCefSink {
+    /// Creates a new TLS Syslog/CEF sink, eagerly validating `server_name` and optional `extra_ca_pem`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Config`] if `server_name` or `extra_ca_pem` is invalid.
     pub fn new(
         target: impl Into<String>,
         server_name: impl Into<String>,
@@ -711,6 +725,7 @@ impl AuditSink for TlsCefSink {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used, reason = "unit test assertions")]
 mod tests {
     use super::*;
     use crate::audit::{AuditEventType, AuditOutcome};
@@ -789,9 +804,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let received = std::str::from_utf8(&buf[..n]).unwrap();
-        assert!(received.contains("CEF:0|Unbatch|demo-app|0.1|AUTH_LOGIN_OK|"));
-        assert!(received.contains("suser=alice"));
+        let payload = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(payload.contains("CEF:0|Unbatch|demo-app|0.1|AUTH_LOGIN_OK|"));
+        assert!(payload.contains("suser=alice"));
     }
 
     #[tokio::test]
@@ -805,7 +820,7 @@ mod tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = Vec::new();
             let mut tmp = [0u8; 2048];
-            while buf.iter().filter(|&&b| b == b'\n').count() < 2 {
+            while buf.iter().fold(0usize, |acc, &b| acc + usize::from(b == b'\n')) < 2 {
                 let n = sock.read(&mut tmp).await.unwrap();
                 if n == 0 {
                     break;
@@ -885,8 +900,8 @@ mod tests {
         let mut buf = vec![0u8; 16_384];
         let (n, _) = tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buf)).await.unwrap().unwrap();
         assert!(n <= MAX_UDP_SYSLOG_BYTES);
-        let received = std::str::from_utf8(&buf[..n]).unwrap();
-        assert!(received.contains("CEF:0|Unbatch|demo-app|0.1|AUTH_LOGIN_FAIL|"));
+        let payload = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(payload.contains("CEF:0|Unbatch|demo-app|0.1|AUTH_LOGIN_FAIL|"));
     }
 
     #[test]
@@ -960,6 +975,11 @@ mod tests {
 
     /// Generates a test Ed25519 CA cert + leaf server cert+key for `localhost` / `127.0.0.1`
     /// using only `ring` (zero extra dev-dependencies).
+    #[expect(clippy::too_many_lines, reason = "self-contained DER X.509 test certificate generator")]
+    #[expect(
+        clippy::similar_names,
+        reason = "CA and leaf certificate extension fields share short ASN.1 abbreviations"
+    )]
     fn generate_test_tls_cert_and_key()
     -> (String, rustls_pki_types::CertificateDer<'static>, rustls_pki_types::PrivateKeyDer<'static>) {
         use base64::Engine as _;
@@ -1161,5 +1181,36 @@ mod tests {
         assert!(received[0].1.contains("suser=u1") && received[0].1.contains("suser=u2"));
         assert!(received[1].1.contains("suser=u3"), "u3 must not be silently lost after TLS 1.3 close_notify");
         assert!(received[2].1.contains("suser=u4"), "u4 must not be silently lost after abrupt FIN");
+    }
+
+    #[tokio::test]
+    async fn file_audit_sink_appends_and_survives_external_logrotate_rename() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let unique = uuid::Uuid::new_v4();
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("unbatch_auth_cef_rotate_{unique}.log"));
+        let rotated = dir.join(format!("unbatch_auth_cef_rotate_{unique}.log.1"));
+
+        let sink = FileAuditSink::new(&path, FileAuditFormat::Cef, CefFormatter::new("demo-app", "0.1"));
+        let ev1 = AuditEvent::new(AuditEventType::AuthLoginOk, AuditOutcome::Success)
+            .with_actor(Some("u-1".into()), Some("before-rotate".into()));
+        sink.emit(ev1).await?;
+
+        // Simulate external logrotate rename without SIGHUP.
+        std::fs::rename(&path, &rotated)?;
+
+        let ev2 = AuditEvent::new(AuditEventType::AuthLoginOk, AuditOutcome::Success)
+            .with_actor(Some("u-2".into()), Some("after-rotate".into()));
+        sink.emit(ev2).await?;
+
+        let old_content = std::fs::read_to_string(&rotated)?;
+        let new_content = std::fs::read_to_string(&path)?;
+        let _ = std::fs::remove_file(&rotated);
+        let _ = std::fs::remove_file(&path);
+
+        assert!(old_content.contains("suser=before-rotate"));
+        assert!(!old_content.contains("suser=after-rotate"));
+        assert!(new_content.contains("suser=after-rotate"));
+        Ok(())
     }
 }

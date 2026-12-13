@@ -13,19 +13,23 @@ use crate::tls::build_rustls_client_config;
 
 /// Active Directory `userAccountControl` ACCOUNTDISABLE flag (bit 1 = 0x0002).
 pub const AD_UAC_ACCOUNT_DISABLE: u64 = 0x0002;
-/// Active Directory LDAP_MATCHING_RULE_IN_CHAIN OID for recursive nested group membership.
+/// Active Directory `LDAP_MATCHING_RULE_IN_CHAIN` OID for recursive nested group membership.
 pub const AD_NESTED_MEMBER_OF_OID: &str = "1.2.840.113556.1.4.1941";
 const LDAP_PAGE_SIZE: i32 = 500;
 
-/// LDAP / Active Directory / FreeIPA / ALD Pro provider configuration.
+/// LDAP / Active Directory / `FreeIPA` / ALD Pro provider configuration.
 #[non_exhaustive]
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public LDAP provider configuration exposes independent boolean feature flags"
+)]
 pub struct LdapConfig {
     /// Logical provider name/slug used when registering multiple LDAP directories (default `"ldap"`).
     pub name: String,
     /// Directory server URL (`ldaps://ad.corp.local:636` or `ldap://ad.corp.local:389` with `use_starttls = true`).
     pub url: String,
-    /// Use StartTLS when connecting via `ldap://` (ignored for `ldaps://`).
+    /// Use `StartTLS` when connecting via `ldap://` (ignored for `ldaps://`).
     pub use_starttls: bool,
     /// Plaintext LDAP is FORBIDDEN by default; set `true` ONLY for isolated local dev/testing.
     pub allow_insecure_plaintext: bool,
@@ -142,6 +146,9 @@ impl LdapConfig {
     }
 
     /// Validates transport security and URL syntax before establishing a connection.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Config`] if the provider name, URL, TLS policy, or filter template is invalid.
     pub fn validate(&self) -> Result<(), AuthError> {
         if self.name.is_empty() || self.name != self.name.trim() || self.name.chars().any(char::is_control) {
             return Err(AuthError::config(
@@ -462,8 +469,12 @@ impl fmt::Debug for LdapProvider {
 }
 
 impl LdapProvider {
+    /// Creates a new LDAP provider after validating `config` and building its TLS client config.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Config`] if `config` or custom CA PEM validation fails.
     pub fn new(mut config: LdapConfig) -> Result<Self, AuthError> {
-        config.url = config.url.trim().to_owned();
+        config.url = String::from(config.url.trim());
         config.validate()?;
         let is_tls = config.url.to_ascii_lowercase().starts_with("ldaps://") || config.use_starttls;
         let tls_config =
@@ -471,12 +482,16 @@ impl LdapProvider {
         Ok(Self { config, tls_config })
     }
 
+    #[must_use]
     pub fn config(&self) -> &LdapConfig {
         &self.config
     }
 
-    /// Executes a live LDAP connectivity probe: connects (with LDAPS or StartTLS), binds with the
+    /// Executes a live LDAP connectivity probe: connects (with LDAPS or `StartTLS`), binds with the
     /// configured service account, and performs a lightweight base-scope search on `user_base_dn`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::ProviderUnavailable`] if connecting, binding, or searching fails or times out.
     pub async fn probe(&self) -> Result<LdapProbeResult, AuthError> {
         let started = std::time::Instant::now();
         let op_timeout = Duration::from_secs(self.config.op_timeout_secs.max(1));
@@ -525,6 +540,10 @@ impl LdapProvider {
     }
 
     /// Authenticates `username` + `password` against the configured LDAP/AD directory.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::InvalidCredentials`] if authentication or group authorization fails, or
+    /// [`AuthError::ProviderUnavailable`] if the directory server cannot be reached.
     pub async fn authenticate(
         &self,
         username: &str,
@@ -562,6 +581,10 @@ impl LdapProvider {
         )?
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential LDAP service bind, user lookup, credential bind, and group extraction"
+    )]
     async fn authenticate_inner(
         &self,
         username: &str,
@@ -768,6 +791,7 @@ impl LdapProvider {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "unit test assertions")]
 mod tests {
     use super::*;
 

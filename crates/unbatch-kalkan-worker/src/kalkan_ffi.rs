@@ -1,7 +1,7 @@
 //! Isolated FFI binding to the official Kazakhstan NCA RK `KalkanCrypt` shared library
-//! (`libkalkancryptwr-64.so` on Linux x86_64).
+//! (`libkalkancryptwr-64.so` on Linux `x86_64`).
 //!
-//! Pinned ABI: NCA RK KalkanCrypt C SDK 2.x 29-slot `stKCFunctionsType` vtable with
+//! Pinned ABI: NCA RK `KalkanCrypt` C SDK 2.x 29-slot `stKCFunctionsType` vtable with
 //! 10-argument `X509ValidateCertificate` (`KalkanCrypt.h`).
 //!
 //! This module is the ONLY place in the entire `unbatch-auth` workspace permitted to use `unsafe`.
@@ -62,7 +62,7 @@ const OUT_META_BUF_CINT: c_int = 65_536;
 const CRL_RESCAN_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_CA_FILE_BYTES: usize = 512 * 1024;
 
-/// Process-global singleton guard: KalkanCrypt initializes global OpenSSL/XMLSec state,
+/// Process-global singleton guard: `KalkanCrypt` initializes global `OpenSSL`/`XMLSec` state,
 /// so at most one `KalkanEngine` may exist in a process at any time.
 static ENGINE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -103,7 +103,7 @@ type KcVerifyDataFn = unsafe extern "C" fn(
     out_cert_len: *mut c_int,
 ) -> c_ulong;
 
-/// Complete 29-slot `stKCFunctionsType` C vtable layout matching official NCA RK KalkanCrypt SDK 2.x `KalkanCrypt.h`.
+/// Complete 29-slot `stKCFunctionsType` C vtable layout matching official NCA RK `KalkanCrypt` SDK 2.x `KalkanCrypt.h`.
 #[repr(C)]
 struct KcFunctionList {
     // 0
@@ -268,15 +268,15 @@ impl From<KzParseError> for KalkanError {
     }
 }
 
-/// Active KalkanCrypt engine wrapping a loaded `libkalkancryptwr-64.so` instance.
+/// Active `KalkanCrypt` engine wrapping a loaded `libkalkancryptwr-64.so` instance.
 ///
 /// Intentionally `!Send` and `!Sync` (contains raw pointer `*const KcFunctionList`);
 /// MUST be created and driven exclusively on one dedicated OS thread.
 ///
 /// Field drop order invariant: `KalkanEngine::drop` calls `KC_XMLFinalize`/`KC_Finalize` first,
-/// then `_lib` unloads the shared library, and finally `_active_guard` releases `ENGINE_ACTIVE`.
+/// then `lib` unloads the shared library, and finally `_active_guard` releases `ENGINE_ACTIVE`.
 pub struct KalkanEngine {
-    _lib: Option<Library>,
+    lib: Option<Library>,
     fns: *const KcFunctionList,
     config: KalkanRuntimeConfig,
     /// All indexed regular `.crl` files in `crl_dir` (supports simultaneous GOST + RSA + delta CRLs).
@@ -294,7 +294,7 @@ pub struct KalkanEngine {
 
 impl KalkanEngine {
     /// Dynamically opens `libkalkancryptwr-64.so`, validates all required vtable slots,
-    /// initializes KalkanCrypt, and loads local NCA RK root/intermediate certificates.
+    /// initializes `KalkanCrypt`, and loads local NCA RK root/intermediate certificates.
     pub fn load(config: KalkanRuntimeConfig) -> Result<Self, KalkanError> {
         let active_guard = EngineActiveGuard::acquire()?;
         Self::load_inner(config, active_guard)
@@ -372,7 +372,7 @@ impl KalkanEngine {
         active_guard: EngineActiveGuard,
     ) -> Self {
         Self {
-            _lib: lib,
+            lib,
             fns,
             config,
             crl_files: Vec::new(),
@@ -394,6 +394,7 @@ impl KalkanEngine {
         unsafe { &*self.fns }
     }
 
+    #[cfg_attr(not(test), expect(clippy::unused_self, reason = "uses self.now_unix_override under cfg(test)"))]
     fn now_unix_secs(&self) -> i64 {
         #[cfg(test)]
         if let Some(ts) = self.now_unix_override {
@@ -496,7 +497,7 @@ impl KalkanEngine {
     /// ignoring `.tmp`/`.part` staging files and clearing deleted CRLs. Throttled unless `force`.
     pub fn refresh_crl_if_changed(&mut self, force: bool) {
         let Some(dir) = &self.config.crl_dir else {
-            if self._lib.is_some() {
+            if self.lib.is_some() {
                 self.crl_files.clear();
             }
             return;
@@ -518,11 +519,7 @@ impl KalkanEngine {
         let mut found: Vec<(PathBuf, SystemTime)> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let lower = file_name.to_ascii_lowercase();
-            if lower.ends_with(".tmp") || lower.ends_with(".part") || !lower.ends_with(".crl") {
+            if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("crl")) {
                 continue;
             }
             // Follow symlinks via `std::fs::metadata(&path)` so Kubernetes ConfigMap mounts
@@ -760,6 +757,10 @@ impl KalkanEngine {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential CMS canonicalization, FFI VerifyData, validation, and cert extraction"
+    )]
     pub fn verify_cms(
         &mut self,
         cms_base64: &str,
@@ -1034,7 +1035,7 @@ impl KalkanEngine {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "NCA RK".to_owned());
         let cert_serial =
-            self.cert_prop(cert_pem_c, KC_CERTPROP_CERT_SN).map(|s| strip_prop_prefix(&s)).unwrap_or_default();
+            self.cert_prop(cert_pem_c, KC_CERTPROP_CERT_SN).map_or_else(String::new, |s| strip_prop_prefix(&s));
         let not_before = self
             .cert_prop(cert_pem_c, KC_CERTPROP_NOTBEFORE)
             .and_then(|s| parse_kalkan_timestamp(&s))
@@ -1145,9 +1146,10 @@ fn extract_c_string_checked(buf: &[u8], reported_len: c_int) -> String {
         return String::new();
     }
     let slice = &buf[..used.min(buf.len())];
-    CStr::from_bytes_until_nul(slice)
-        .map(|c| c.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| String::from_utf8_lossy(slice).trim_end_matches('\0').to_owned())
+    CStr::from_bytes_until_nul(slice).map_or_else(
+        |_| String::from_utf8_lossy(slice).trim_end_matches('\0').to_owned(),
+        |c| c.to_string_lossy().into_owned(),
+    )
 }
 
 fn check_verify_info_ok(out_info: &str) -> Result<(), KalkanError> {
@@ -1281,7 +1283,7 @@ pub(crate) fn is_ocsp_transport_error(code: KzRejectCode, reason: &str) -> bool 
         || lower.contains("try later")
 }
 
-/// Strictly classifies KalkanCrypt `KEY_USAGE` and `EXT_KEY_USAGE` strings with OID token boundaries
+/// Strictly classifies `KalkanCrypt` `KEY_USAGE` and `EXT_KEY_USAGE` strings with OID token boundaries
 /// and support for universal GOST 2022 (`AuthAndSign`) keys.
 pub(crate) fn classify_kalkan_key_usage(ku: &str, eku: &str) -> KzCertUsage {
     let eku_tokens = split_oid_tokens(eku);
@@ -1333,7 +1335,7 @@ fn parse_ascii_i64(s: &str) -> Option<i64> {
     s.parse().ok()
 }
 
-/// Parses KalkanCrypt `NOTBEFORE` / `NOTAFTER` strings safely (ASCII-checked, checked arithmetic,
+/// Parses `KalkanCrypt` `NOTBEFORE` / `NOTAFTER` strings safely (ASCII-checked, checked arithmetic,
 /// fail-closed on unknown timezones).
 pub(crate) fn parse_kalkan_timestamp(raw: &str) -> Option<i64> {
     let val = strip_prop_prefix(raw);
@@ -1529,6 +1531,7 @@ fn parse_subject_dn_fields(dn: &str) -> (Option<String>, Option<String>, String,
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used, reason = "FFI unit test harness assertions")]
 pub(crate) mod tests {
     use std::cell::RefCell;
 
@@ -1645,6 +1648,7 @@ pub(crate) mod tests {
     // ── Thread-local mock vtable harness (100% Miri-compatible!) ───────────
 
     #[derive(Default)]
+    #[expect(clippy::struct_excessive_bools, reason = "mock FFI harness tracks independent fault-injection flags")]
     struct MockFfiState {
         init_calls: usize,
         xml_finalize_calls: usize,
@@ -1659,7 +1663,7 @@ pub(crate) mod tests {
         verify_xml_rc: c_ulong,
         verify_xml_info: String,
         xml_cert_pem: String,
-        /// Per-path responses for `X509ValidateCertificate` (path_substring -> (rc, out_info))
+        /// Per-path responses for `X509ValidateCertificate` (`path_substring` -> `(rc, out_info)`)
         validate_rules: Vec<(String, c_ulong, String)>,
         validate_default: (c_ulong, String),
         validate_retry_once: bool,
@@ -1804,8 +1808,7 @@ pub(crate) mod tests {
                 .validate_rules
                 .iter()
                 .find(|(needle, _, _)| path.contains(needle.as_str()))
-                .map(|(_, rc, info)| (*rc, info.clone()))
-                .unwrap_or_else(|| st.validate_default.clone());
+                .map_or_else(|| st.validate_default.clone(), |(_, rc, info)| (*rc, info.clone()));
             // SAFETY: `out_info` and `out_info_len` are valid output pointers from `run_validate_certificate`.
             let _ = unsafe { write_c_buf(out_info, out_info_len, info.as_bytes()) };
             rc
@@ -2289,7 +2292,7 @@ pub(crate) mod tests {
         assert_eq!(org.as_deref(), Some(r#"ТОО "РОМАШКА", БЦ"#));
 
         let (iin2, _, name2, _, conflict2) =
-            parse_subject_dn_fields(r#"CN=\D0\98\D0\92\D0\90\D0\9D,SERIALNUMBER=IIN900101300123"#);
+            parse_subject_dn_fields(r"CN=\D0\98\D0\92\D0\90\D0\9D,SERIALNUMBER=IIN900101300123");
         assert!(!conflict2);
         assert_eq!(name2, "ИВАН");
         assert_eq!(iin2.as_deref(), Some("900101300123"));

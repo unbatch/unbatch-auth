@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use crate::error::AuthError;
 
 /// Dynamic runtime resolver for OIDC providers (e.g. loaded from PostgreSQL with encrypted secrets
-/// and warm JWKS/discovery caches so IdPs can be added, updated, or disabled without restarting).
+/// and warm JWKS/discovery caches so `IdPs` can be added, updated, or disabled without restarting).
 #[cfg(feature = "oidc")]
 #[async_trait]
 pub trait OidcProviderResolver: Send + Sync {

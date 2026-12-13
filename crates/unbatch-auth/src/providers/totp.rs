@@ -1,6 +1,6 @@
 use std::fmt::{self, Write as _};
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit as _, Mac};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use sha1::Sha1;
@@ -90,6 +90,9 @@ pub(crate) fn create_enrollment_internal(
 ///
 /// For end-to-end storage-backed enrollment, prefer [`crate::AuthService::begin_totp_enrollment`]
 /// and [`crate::AuthService::confirm_totp_enrollment`].
+///
+/// # Errors
+/// Returns [`AuthError`] if encrypting the TOTP secret or hashing recovery codes fails.
 pub fn create_enrollment(
     master_key: &MasterKey,
     user_id: &str,
@@ -100,6 +103,9 @@ pub fn create_enrollment(
 }
 
 /// Generates a new 160-bit (20-byte) TOTP enrollment + `recovery_code_count` one-time recovery codes.
+///
+/// # Errors
+/// Returns [`AuthError`] if encrypting the TOTP secret or hashing recovery codes fails.
 pub fn create_enrollment_with_count(
     master_key: &MasterKey,
     user_id: &str,
@@ -118,9 +124,12 @@ pub fn create_enrollment_with_count(
 /// use unbatch_auth::providers::totp::totp_at_time;
 ///
 /// // RFC 6238 SHA-1 test vector (t = 59s)
-/// let code = totp_at_time(b"12345678901234567890", 59).unwrap();
+/// let code = totp_at_time(b"12345678901234567890", 59)?;
 /// assert_eq!(code, "287082");
+/// # Ok::<(), unbatch_auth::AuthError>(())
 /// ```
+/// # Errors
+/// Returns [`AuthError::Config`] if `secret` cannot initialize the HMAC-SHA1 state.
 pub fn totp_at_step(secret: &[u8], step: u64) -> Result<String, AuthError> {
     let mut mac = HmacSha1::new_from_slice(secret).map_err(|_| AuthError::config("invalid TOTP HMAC key"))?;
     mac.update(&step.to_be_bytes());
@@ -136,6 +145,9 @@ pub fn totp_at_step(secret: &[u8], step: u64) -> Result<String, AuthError> {
 }
 
 /// Computes the 6-digit RFC 6238 TOTP code for raw secret bytes at `unix_secs` (rejects negative timestamps).
+///
+/// # Errors
+/// Returns [`AuthError::Config`] if `unix_secs` is negative or HMAC initialization fails.
 pub fn totp_at_time(secret: &[u8], unix_secs: i64) -> Result<String, AuthError> {
     if unix_secs < 0 {
         return Err(AuthError::config("TOTP unix timestamp cannot be negative"));
@@ -148,6 +160,9 @@ pub fn totp_at_time(secret: &[u8], unix_secs: i64) -> Result<String, AuthError> 
 ///
 /// Returns `Ok(Some(matched_step))` when valid within `±1` step and strictly greater than `last_used_step`,
 /// or `Ok(None)` if invalid, negative timestamp, or replayed.
+///
+/// # Errors
+/// Returns [`AuthError`] if decrypting `encrypted_secret` or computing the TOTP code fails.
 pub fn verify_encrypted_totp(
     master_key: &MasterKey,
     user_id: &str,
@@ -210,6 +225,9 @@ fn generate_raw_recovery_codes(count: usize) -> Vec<SecretString> {
 
 /// Generates `count` recovery codes formatted `XXXX-XXXX` with `MasterKey`-keyed salted HMAC-SHA256
 /// hashes (`hmac:<salt_hex>:<hmac_hex>`), defeating offline brute force from a database dump alone.
+///
+/// # Errors
+/// Returns [`AuthError`] if keyed HMAC derivation fails.
 pub fn generate_recovery_codes_keyed(
     master_key: &MasterKey,
     count: usize,
@@ -223,6 +241,9 @@ pub fn generate_recovery_codes_keyed(
 }
 
 /// Normalizes a recovery code and computes a salted HMAC-SHA256 hash keyed by `master_key` (`hmac:<salt>:<mac>`).
+///
+/// # Errors
+/// Returns [`AuthError`] if keyed HMAC derivation fails.
 pub fn hash_recovery_code_keyed(master_key: &MasterKey, code: &str) -> Result<String, AuthError> {
     let norm = normalize_recovery_code(code);
     let salt_hex = generate_random_hex(16);
@@ -233,6 +254,9 @@ pub fn hash_recovery_code_keyed(master_key: &MasterKey, code: &str) -> Result<St
 
 /// Matches a recovery code against `stored_hashes`, supporting both `MasterKey`-keyed (`hmac:<salt>:<mac>`)
 /// and legacy persisted salted SHA-256 (`<salt>:<sha256>`) entries in constant time.
+///
+/// # Errors
+/// Returns [`AuthError`] if keyed HMAC verification fails.
 pub fn match_recovery_code_keyed(
     master_key: &MasterKey,
     code: &str,
@@ -265,7 +289,7 @@ pub fn match_recovery_code_keyed(
 }
 
 fn normalize_recovery_code(code: &str) -> Zeroizing<String> {
-    let s: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect();
+    let s: String = code.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect();
     Zeroizing::new(s)
 }
 
@@ -293,6 +317,9 @@ pub fn base32_encode(input: &[u8]) -> String {
 }
 
 /// Standard RFC 4648 Base32 decoder (case-insensitive, ignores spaces and `=` padding).
+///
+/// # Errors
+/// Returns [`AuthError::Config`] if `input` contains non-Base32 characters.
 pub fn base32_decode(input: &str) -> Result<Vec<u8>, AuthError> {
     let mut out = Vec::with_capacity(input.len().saturating_mul(5) / 8);
     let mut buffer: u32 = 0;
@@ -330,6 +357,7 @@ fn percent_encode_uri_component(input: &str) -> String {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used, reason = "unit test assertions")]
 mod tests {
     use super::*;
 

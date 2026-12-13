@@ -1,4 +1,5 @@
 #![cfg(all(feature = "ldap", feature = "totp", feature = "axum"))]
+#![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "integration test assertions")]
 
 use std::sync::Arc;
 
@@ -21,15 +22,17 @@ use unbatch_auth::{
 fn ber_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
     let mut out = vec![tag];
     let len = value.len();
-    if len < 0x80 {
-        out.push(len as u8);
-    } else if len <= 0xff {
-        out.push(0x81);
-        out.push(len as u8);
+    if let Ok(short) = u8::try_from(len) {
+        if short < 0x80 {
+            out.push(short);
+        } else {
+            out.push(0x81);
+            out.push(short);
+        }
     } else {
+        let len16 = u16::try_from(len).unwrap();
         out.push(0x82);
-        out.push((len >> 8) as u8);
-        out.push((len & 0xff) as u8);
+        out.extend_from_slice(&len16.to_be_bytes());
     }
     out.extend_from_slice(value);
     out
@@ -130,8 +133,8 @@ async fn start_mock_ldap_server(user_dn: String, expected_user_pass: String) -> 
                             let ok = (dn == "cn=svc,dc=corp,dc=local" && pass == "svc-secret")
                                 || (dn == user_dn && pass == expected_user_pass);
                             let code = if ok { 0 } else { 49 };
-                            let resp = ldap_msg(msg_id_bytes, &ldap_result_op(0x61, code));
-                            if stream.write_all(&resp).await.is_err() {
+                            let reply = ldap_msg(msg_id_bytes, &ldap_result_op(0x61, code));
+                            if stream.write_all(&reply).await.is_err() {
                                 break;
                             }
                         }
@@ -155,8 +158,7 @@ async fn start_mock_ldap_server(user_dn: String, expected_user_pass: String) -> 
                                 break;
                             }
                         }
-                        0x42 => break, // UnbindRequest
-                        _ => break,
+                        _ => break, // UnbindRequest (0x42) or unsupported op
                     }
                 }
             });
@@ -172,6 +174,7 @@ async fn body_str(resp: axum::response::Response) -> String {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "end-to-end LDAP + TOTP two-step login and lockout integration test")]
 async fn ldap_login_enforces_totp_mfa_and_completes_two_step_flow() {
     let user_dn = "cn=ldap_alice,ou=Users,dc=corp,dc=local".to_owned();
     let ldap_url = start_mock_ldap_server(user_dn.clone(), "CorpPass!2026".into()).await;
@@ -278,8 +281,8 @@ async fn ldap_login_enforces_totp_mfa_and_completes_two_step_flow() {
         Arc::new(svc2.with_master_key(MasterKey::generate()).with_ldap_provider(LdapProvider::new(ldap_cfg2).unwrap()));
     let init = svc2.login_ldap("ldap_alice", SecretString::new("CorpPass!2026"), &ctx).await.unwrap();
     let enr2 = svc2.begin_totp_enrollment(&init.principal.user_id).await.unwrap();
-    let sec2 = base32_decode(enr2.secret_base32.expose()).unwrap();
-    let code2 = totp_at_time(&sec2, now_unix_secs() - 30).unwrap();
+    let raw_secret2 = base32_decode(enr2.secret_base32.expose()).unwrap();
+    let code2 = totp_at_time(&raw_secret2, now_unix_secs() - 30).unwrap();
     svc2.confirm_totp_enrollment(&init.principal.user_id, &code2, &ctx).await.unwrap();
 
     let AuthError::MfaRequired { challenge_token: ch2 } =
@@ -330,8 +333,8 @@ async fn ldap_uses_immutable_object_guid_across_ou_moves_preserving_totp_and_dis
                     let Some((op_tag, _op_val, _)) = ber_read_tlv(rest) else { break };
                     match op_tag {
                         0x60 => {
-                            let resp = ldap_msg(msg_id_bytes, &ldap_result_op(0x61, 0));
-                            if stream.write_all(&resp).await.is_err() {
+                            let reply = ldap_msg(msg_id_bytes, &ldap_result_op(0x61, 0));
+                            if stream.write_all(&reply).await.is_err() {
                                 break;
                             }
                         }
@@ -427,8 +430,8 @@ async fn ldap_case_insensitive_lockout_disabled_precheck_and_single_audit_on_lda
                                 pw == "GoodPass!2026"
                             };
                             let rc = if ok { 0 } else { 49 };
-                            let resp = ldap_msg(msg_id_bytes, &ldap_result_op(0x61, rc));
-                            if stream.write_all(&resp).await.is_err() {
+                            let reply = ldap_msg(msg_id_bytes, &ldap_result_op(0x61, rc));
+                            if stream.write_all(&reply).await.is_err() {
                                 break;
                             }
                         }
@@ -588,8 +591,8 @@ async fn ldap_nested_groups_paged_search_resolves_recursive_membership() {
                     let Some((op_tag, _op_val, _)) = ber_read_tlv(rest) else { break };
                     match op_tag {
                         0x60 => {
-                            let resp = ldap_msg(msg_id_bytes, &ldap_result_op(0x61, 0));
-                            if stream.write_all(&resp).await.is_err() {
+                            let reply = ldap_msg(msg_id_bytes, &ldap_result_op(0x61, 0));
+                            if stream.write_all(&reply).await.is_err() {
                                 break;
                             }
                         }
@@ -636,8 +639,7 @@ async fn ldap_nested_groups_paged_search_resolves_recursive_membership() {
                                 }
                             }
                         }
-                        0x42 => break,
-                        _ => break,
+                        _ => break, // UnbindRequest (0x42) or unsupported op
                     }
                 }
             });

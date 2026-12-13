@@ -6,6 +6,7 @@
     feature = "api-tokens",
     feature = "axum"
 ))]
+#![expect(clippy::unwrap_used, clippy::expect_used, reason = "integration test assertions")]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -62,6 +63,10 @@ fn extract_cookie_pair(resp: &axum::response::Response, name: &str) -> Option<St
 // ── 1. Bootstrap Admin, Password Policy & Password Change Flow ─────────────
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end bootstrap admin, password policy, and password change rotation test"
+)]
 async fn bootstrap_admin_password_policy_and_http_password_change_rotates_and_revokes_other_sessions() {
     let cfg = AuthConfig::default().with_password_policy(PasswordPolicy::default().with_min_len(12));
     let (svc, store, audit) = AuthService::in_memory(cfg);
@@ -221,6 +226,10 @@ async fn bootstrap_admin_password_policy_and_http_password_change_rotates_and_re
 // ── 2. Complete TOTP Lifecycle (HTTP setup/confirm/disable + admin reset) ──
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end TOTP HTTP setup, confirm, disable, and admin reset lifecycle test"
+)]
 async fn totp_http_setup_confirm_disable_and_admin_reset_lifecycle() {
     let cfg = AuthConfig::default()
         .with_totp_recovery_code_count(6)
@@ -372,7 +381,7 @@ async fn totp_http_setup_confirm_disable_and_admin_reset_lifecycle() {
     let updated = store.find_by_id(&alice.id).await.unwrap().unwrap();
     assert!(!updated.totp_enabled);
     assert!(updated.totp_secret_enc.is_none());
-    assert!(updated.recovery_hashes.is_empty());
+    assert_eq!(updated.recovery_hashes, Vec::<String>::new());
     assert_eq!(updated.failed_attempts, 0);
 
     // Passwordless external user (OIDC) can disable TOTP using a valid TOTP code, AND admin_reset_totp revokes sessions.
@@ -387,7 +396,7 @@ async fn totp_http_setup_confirm_disable_and_admin_reset_lifecycle() {
             AuthMethod::Oidc,
             vec![unbatch_auth::Amr::Sso],
             "sub-bob".into(),
-            Default::default(),
+            std::collections::BTreeMap::new(),
             &ctx,
         )
         .await
@@ -423,6 +432,10 @@ async fn totp_http_setup_confirm_disable_and_admin_reset_lifecycle() {
 // ── 3. Scoped API Tokens & Anti-Escalation ─────────────────────────────────
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end scoped API tokens CRUD, auth, disable invalidation, and anti-escalation test"
+)]
 async fn scoped_api_tokens_crud_auth_disable_invalidation_and_anti_escalation() {
     let (svc, store, audit) = AuthService::in_memory(AuthConfig::default());
     let svc = Arc::new(svc.with_master_key(MasterKey::generate()));
@@ -832,15 +845,17 @@ async fn dynamic_oidc_resolver_probe_jit_policy_and_logout_with_encrypted_id_tok
 fn ber_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
     let mut out = vec![tag];
     let len = value.len();
-    if len < 0x80 {
-        out.push(len as u8);
-    } else if len <= 0xff {
-        out.push(0x81);
-        out.push(len as u8);
+    if let Ok(short) = u8::try_from(len) {
+        if short < 0x80 {
+            out.push(short);
+        } else {
+            out.push(0x81);
+            out.push(short);
+        }
     } else {
+        let len16 = u16::try_from(len).unwrap();
         out.push(0x82);
-        out.push((len >> 8) as u8);
-        out.push((len & 0xff) as u8);
+        out.extend_from_slice(&len16.to_be_bytes());
     }
     out.extend_from_slice(value);
     out
@@ -933,8 +948,8 @@ async fn start_mock_ldap_dir(allowed_user: &'static str, user_dn: &'static str, 
                             let pass = std::str::from_utf8(pass_bytes).unwrap_or("");
                             let ok = (dn == "cn=svc,dc=corp,dc=local" && pass == "svc-secret")
                                 || (dn == user_dn && pass == user_pass);
-                            let resp = ldap_msg(msg_id_bytes, &ldap_result_op(0x61, if ok { 0 } else { 49 }));
-                            let _ = stream.write_all(&resp).await;
+                            let reply = ldap_msg(msg_id_bytes, &ldap_result_op(0x61, if ok { 0 } else { 49 }));
+                            let _ = stream.write_all(&reply).await;
                         }
                         0x63 => {
                             // Inspect baseObject & scope (0 = Base for probe, 2 = Subtree for user search).
@@ -1170,7 +1185,7 @@ async fn totp_default_fail_closed_reenroll_toctou_and_setup_rate_limit() {
             AuthMethod::Local,
             vec![unbatch_auth::Amr::Pwd],
             user.id.clone(),
-            Default::default(),
+            std::collections::BTreeMap::new(),
             &ctx,
         )
         .await
@@ -1251,11 +1266,25 @@ async fn logout_is_strictly_local_and_logout_with_redirect_rejects_revoked_sessi
 
     // Issue two OIDC sessions with provider_name and encrypted id_token_hint.
     let s1 = svc
-        .issue_session(&u, AuthMethod::Oidc, vec![unbatch_auth::Amr::Sso], "sub-lo".into(), Default::default(), &ctx)
+        .issue_session(
+            &u,
+            AuthMethod::Oidc,
+            vec![unbatch_auth::Amr::Sso],
+            "sub-lo".into(),
+            std::collections::BTreeMap::new(),
+            &ctx,
+        )
         .await
         .unwrap();
     let s2 = svc
-        .issue_session(&u, AuthMethod::Oidc, vec![unbatch_auth::Amr::Sso], "sub-lo".into(), Default::default(), &ctx)
+        .issue_session(
+            &u,
+            AuthMethod::Oidc,
+            vec![unbatch_auth::Amr::Sso],
+            "sub-lo".into(),
+            std::collections::BTreeMap::new(),
+            &ctx,
+        )
         .await
         .unwrap();
     for s in [&s1, &s2] {
@@ -1315,8 +1344,8 @@ async fn ldap_disable_totp_enforces_dual_factor_and_handles_collision_suffix() {
 
     let enroll = svc.begin_totp_enrollment(&ldap_user.id).await.unwrap();
     let raw = base32_decode(enroll.secret_base32.expose()).unwrap();
-    let prev = totp_at_time(&raw, now - 30).unwrap();
-    svc.confirm_totp_enrollment(&ldap_user.id, &prev, &ctx).await.unwrap();
+    let prev_code = totp_at_time(&raw, now - 30).unwrap();
+    svc.confirm_totp_enrollment(&ldap_user.id, &prev_code, &ctx).await.unwrap();
 
     let sess = svc
         .issue_session(
@@ -1324,7 +1353,7 @@ async fn ldap_disable_totp_enforces_dual_factor_and_handles_collision_suffix() {
             AuthMethod::Ldap,
             vec![unbatch_auth::Amr::Pwd, unbatch_auth::Amr::Otp],
             "uid=jdoe,dc=corp,dc=local".into(),
-            Default::default(),
+            std::collections::BTreeMap::new(),
             &ctx,
         )
         .await
@@ -1364,6 +1393,14 @@ async fn ldap_disable_totp_enforces_dual_factor_and_handles_collision_suffix() {
 async fn api_token_hardening_rollback_validation_must_change_and_has_scope_fail_closed() {
     use std::collections::BTreeSet;
     use unbatch_auth::{ApiTokenConfig, ApiTokenRecord, ApiTokenStore, AuditSink, MemoryAuthStore};
+
+    struct FailSink;
+    #[async_trait]
+    impl AuditSink for FailSink {
+        async fn emit(&self, _event: AuditEvent) -> Result<(), AuthError> {
+            Err(AuthError::storage("audit db down"))
+        }
+    }
 
     // Prefix validation rejects whitespace and < 2 chars.
     assert!(ApiTokenConfig::default().with_prefix(" ubt_").validate().is_err());
@@ -1407,7 +1444,7 @@ async fn api_token_hardening_rollback_validation_must_change_and_has_scope_fail_
             AuthMethod::Local,
             vec![unbatch_auth::Amr::Pwd],
             "ext-sub-999".into(),
-            Default::default(),
+            std::collections::BTreeMap::new(),
             &ctx,
         )
         .await
@@ -1434,13 +1471,6 @@ async fn api_token_hardening_rollback_validation_must_change_and_has_scope_fail_
     assert!(authed.expires_at < 9_007_199_254_740_991); // JS Number.MAX_SAFE_INTEGER
 
     // Durable audit failure rolls back (revokes) newly created API token!
-    struct FailSink;
-    #[async_trait]
-    impl AuditSink for FailSink {
-        async fn emit(&self, _event: AuditEvent) -> Result<(), AuthError> {
-            Err(AuthError::storage("audit db down"))
-        }
-    }
     let store2 = Arc::new(MemoryAuthStore::new());
     let u2 = UserRecord::new("u-rb", "rb_user", now);
     store2.create_user(u2.clone()).await.unwrap();
@@ -1525,6 +1555,7 @@ async fn oidc_probe_bypasses_cache_and_detects_live_failure() {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "end-to-end break-glass local login and unknown provider rate-limiting test")]
 async fn break_glass_local_login_survives_broken_resolvers_and_unknown_providers_are_rate_limited() {
     use unbatch_auth::http_axum::ClientIpSource;
 
@@ -1640,7 +1671,14 @@ async fn break_glass_local_login_survives_broken_resolvers_and_unknown_providers
     let u0 = UserRecord::new("u0", "u0", now_unix_secs());
     store0.create_user(u0.clone()).await.unwrap();
     let s0 = svc0
-        .issue_session(&u0, AuthMethod::Local, vec![], "u0".into(), Default::default(), &RequestContext::default())
+        .issue_session(
+            &u0,
+            AuthMethod::Local,
+            vec![],
+            "u0".into(),
+            std::collections::BTreeMap::new(),
+            &RequestContext::default(),
+        )
         .await
         .unwrap();
     let _ = svc0.authenticate_session_token(s0.token.expose()).await.unwrap();
