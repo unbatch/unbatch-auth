@@ -173,7 +173,7 @@ async fn wait_for_peer_eof(stream: &tokio::net::UnixStream) {
             Ok(_) => {
                 // Unexpected trailing byte from peer while waiting for response; keep waiting for EOF.
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(_) => return,
         }
     }
@@ -262,6 +262,63 @@ fn prepare_unix_socket_fs(socket_path: &std::path::Path, expected_uid: u32) -> R
 }
 
 #[cfg(unix)]
+fn is_authorized_unix_peer(stream: &tokio::net::UnixStream, expected_uid: u32) -> bool {
+    match stream.peer_cred() {
+        Ok(cred) if cred.uid() == expected_uid => true,
+        Ok(cred) => {
+            tracing::warn!(peer_uid = cred.uid(), expected_uid, "rejected unauthorized UDS peer UID");
+            false
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to read UDS peer_cred; dropping connection");
+            false
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn handle_unix_connection(
+    mut stream: tokio::net::UnixStream,
+    eng: EngineHandle,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let _permit = permit;
+    let req = match tokio::time::timeout(Duration::from_secs(3), protocol::read_request(&mut stream)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                protocol::write_response(&mut stream, &WorkerResponse::error(e.to_string())),
+            )
+            .await;
+            return;
+        }
+        Err(_) => {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                protocol::write_response(&mut stream, &WorkerResponse::error("read timeout")),
+            )
+            .await;
+            return;
+        }
+    };
+    // Cancel queued verification promptly if the peer disconnects before a response is ready.
+    let resp = if matches!(req, WorkerRequest::Health { .. }) {
+        eng.dispatch(req).await
+    } else {
+        tokio::select! {
+            biased;
+            r = eng.dispatch(req) => r,
+            () = wait_for_peer_eof(&stream) => {
+                tracing::debug!("UDS peer disconnected while waiting for verification response");
+                return;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(3), protocol::write_response(&mut stream, &resp)).await;
+}
+
+#[cfg(unix)]
 async fn serve_unix(socket_path: PathBuf, engine: EngineHandle) -> Result<(), String> {
     serve_unix_with_shutdown(socket_path, engine, std::future::pending(), Duration::from_secs(5)).await
 }
@@ -319,7 +376,7 @@ where
 
     loop {
         tokio::select! {
-            _ = &mut shutdown => {
+            () = &mut shutdown => {
                 tracing::info!("received shutdown signal; shutting down unbatch-kalkan-worker");
                 break;
             }
@@ -342,16 +399,8 @@ where
                     }
                 };
                 // Enforce SO_PEERCRED UID check before reading untrusted bytes.
-                match stream.peer_cred() {
-                    Ok(cred) if cred.uid() == expected_uid => {}
-                    Ok(cred) => {
-                        tracing::warn!(peer_uid = cred.uid(), expected_uid, "rejected unauthorized UDS peer UID");
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "failed to read UDS peer_cred; dropping connection");
-                        continue;
-                    }
+                if !is_authorized_unix_peer(&stream, expected_uid) {
+                    continue;
                 }
 
                 let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
@@ -369,41 +418,7 @@ where
                     continue;
                 };
 
-                let eng = engine.clone();
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    let req = match tokio::time::timeout(Duration::from_secs(3), protocol::read_request(&mut stream)).await {
-                        Ok(Ok(r)) => r,
-                        Ok(Err(e)) => {
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(2),
-                                protocol::write_response(&mut stream, &WorkerResponse::error(e.to_string())),
-                            ).await;
-                            return;
-                        }
-                        Err(_) => {
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(2),
-                                protocol::write_response(&mut stream, &WorkerResponse::error("read timeout")),
-                            ).await;
-                            return;
-                        }
-                    };
-                    // Cancel queued verification promptly if the peer disconnects before a response is ready.
-                    let resp = if matches!(req, WorkerRequest::Health { .. }) {
-                        eng.dispatch(req).await
-                    } else {
-                        tokio::select! {
-                            biased;
-                            r = eng.dispatch(req) => r,
-                            () = wait_for_peer_eof(&stream) => {
-                                tracing::debug!("UDS peer disconnected while waiting for verification response");
-                                return;
-                            }
-                        }
-                    };
-                    let _ = tokio::time::timeout(Duration::from_secs(3), protocol::write_response(&mut stream, &resp)).await;
-                });
+                tasks.spawn(handle_unix_connection(stream, engine.clone(), permit));
             }
         }
     }
@@ -518,6 +533,7 @@ mod tests {
 
     #[cfg(unix)]
     #[cfg_attr(miri, ignore)]
+    #[expect(clippy::expect_used, reason = "unit test timeout assertion")]
     #[tokio::test]
     async fn serve_unix_enforces_lock_answers_health_handles_overload_and_drains_cleanly() {
         use std::os::unix::fs::PermissionsExt;
@@ -622,6 +638,7 @@ mod tests {
 
     #[cfg(unix)]
     #[cfg_attr(miri, ignore)]
+    #[expect(clippy::expect_used, reason = "unit test timeout assertion")]
     #[tokio::test]
     async fn wait_for_peer_eof_detects_client_disconnect_promptly() {
         use tokio::net::UnixStream;

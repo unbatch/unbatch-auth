@@ -44,11 +44,20 @@ pub struct SessionCache {
 
 impl std::fmt::Debug for SessionCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SessionCache")
-            .field("capacity", &self.capacity)
-            .field("ttl", &self.ttl)
-            .field("len", &self.len())
-            .finish_non_exhaustive()
+        let mut s = f.debug_struct("SessionCache");
+        s.field("capacity", &self.capacity).field("ttl", &self.ttl);
+        match self.inner.try_lock() {
+            Ok(guard) => {
+                s.field("len", &guard.entries.len());
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                s.field("poisoned", &true);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                s.field("len", &"<locked>");
+            }
+        }
+        s.finish_non_exhaustive()
     }
 }
 
@@ -83,6 +92,7 @@ impl SessionCache {
                 let mut guard = poisoned.into_inner();
                 guard.entries.clear();
                 guard.order.clear();
+                guard.next_seq = 0;
                 self.inner.clear_poison();
                 tracing::warn!("SessionCache mutex was poisoned; cleared stale entries and recovered");
                 guard
@@ -293,6 +303,11 @@ mod tests {
         assert!(handle.join().is_err());
         assert!(cache.inner.is_poisoned());
 
+        // Formatting Debug must remain read-only and never silently mutate or clear poison state.
+        let debug_str = format!("{cache:?}");
+        assert!(debug_str.contains("poisoned: true"));
+        assert!(cache.inner.is_poisoned());
+
         // Fail-closed: stale entries MUST NOT be returned, and poison flag MUST be cleared.
         assert!(cache.get("h_stale").is_none());
         assert!(!cache.inner.is_poisoned());
@@ -302,6 +317,24 @@ mod tests {
         let (s2, p2) = sample_pair("u2", "s2", "h_fresh");
         cache.insert(s2, p2);
         assert!(cache.get("h_fresh").is_some());
+        assert_eq!(cache.len(), 1);
+
+        // Poison again before insert() and verify stale entries are wiped before storing the new session.
+        let poisoned_ref_insert = Arc::clone(&cache);
+        let handle_insert = std::thread::spawn(move || {
+            let _guard = poisoned_ref_insert.inner.lock();
+            #[expect(clippy::panic, reason = "deliberately poison mutex to test insert recovery")]
+            {
+                panic!("simulated panic before insert");
+            }
+        });
+        assert!(handle_insert.join().is_err());
+        assert!(cache.inner.is_poisoned());
+        let (s3, p3) = sample_pair("u3", "s3", "h_after_insert");
+        cache.insert(s3, p3);
+        assert!(!cache.inner.is_poisoned());
+        assert!(cache.get("h_fresh").is_none());
+        assert!(cache.get("h_after_insert").is_some());
         assert_eq!(cache.len(), 1);
 
         // Poison again before invalidate_token and verify full fail-closed wipe + recovery.
@@ -318,6 +351,6 @@ mod tests {
         cache.invalidate_token("unrelated");
         assert!(!cache.inner.is_poisoned());
         assert!(cache.is_empty());
-        assert!(cache.get("h_fresh").is_none());
+        assert!(cache.get("h_after_insert").is_none());
     }
 }

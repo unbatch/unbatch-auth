@@ -389,8 +389,8 @@ impl KalkanEngine {
 
     fn vtable(&self) -> &KcFunctionList {
         // SAFETY: `self.fns` was validated non-null and aligned during construction, points to
-        // static vtable storage inside `self._lib` (or `'static` mock vtable in unit tests), and
-        // `self._lib` is dropped after `KalkanEngine::drop`.
+        // static vtable storage inside `self.lib` (or `'static` mock vtable in unit tests), and
+        // `self.lib` is dropped after `KalkanEngine::drop`.
         unsafe { &*self.fns }
     }
 

@@ -452,7 +452,9 @@ mod tests {
                             crl_loaded: true,
                         }
                     }
-                    _ => KalkanWorkerResponse::Error { v: KALKAN_IPC_PROTOCOL_VERSION, message: "unexpected".into() },
+                    KalkanWorkerRequest::VerifyXml { .. } => {
+                        KalkanWorkerResponse::Error { v: KALKAN_IPC_PROTOCOL_VERSION, message: "unexpected".into() }
+                    }
                 };
                 let payload = serde_json::to_vec(&resp).unwrap();
                 let payload_len = u32::try_from(payload.len()).unwrap();

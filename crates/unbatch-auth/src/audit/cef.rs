@@ -1186,15 +1186,31 @@ mod tests {
     #[tokio::test]
     async fn file_audit_sink_appends_and_survives_external_logrotate_rename() -> Result<(), Box<dyn std::error::Error>>
     {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
         let unique = uuid::Uuid::new_v4();
         let dir = std::env::temp_dir();
         let path = dir.join(format!("unbatch_auth_cef_rotate_{unique}.log"));
         let rotated = dir.join(format!("unbatch_auth_cef_rotate_{unique}.log.1"));
+        let _cleanup_path = RemoveOnDrop(path.clone());
+        let _cleanup_rotated = RemoveOnDrop(rotated.clone());
 
         let sink = FileAuditSink::new(&path, FileAuditFormat::Cef, CefFormatter::new("demo-app", "0.1"));
         let ev1 = AuditEvent::new(AuditEventType::AuthLoginOk, AuditOutcome::Success)
             .with_actor(Some("u-1".into()), Some("before-rotate".into()));
         sink.emit(ev1).await?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+            assert_eq!(mode & 0o077, 0, "audit file must not be accessible to group/others (got {mode:03o})");
+        }
 
         // Simulate external logrotate rename without SIGHUP.
         std::fs::rename(&path, &rotated)?;
@@ -1205,8 +1221,6 @@ mod tests {
 
         let old_content = std::fs::read_to_string(&rotated)?;
         let new_content = std::fs::read_to_string(&path)?;
-        let _ = std::fs::remove_file(&rotated);
-        let _ = std::fs::remove_file(&path);
 
         assert!(old_content.contains("suser=before-rotate"));
         assert!(!old_content.contains("suser=after-rotate"));
