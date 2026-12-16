@@ -1,0 +1,44 @@
+{
+  "name": "@unbatch/kz-eds",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript browser client for Kazakhstan NCA EDS authentication (NCALayer / OpenNCALayer WebSocket + eGov Mobile QR + offline ISO/IEC 18004 SVG QR encoder) compatible with unbatch-auth",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/unbatch/unbatch-auth.git",
+    "directory": "clients/kz-eds-ts"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./kz-eds": {
+      "types": "./src/kzEds.ts",
+      "default": "./src/kzEds.ts"
+    },
+    "./qr-svg": {
+      "types": "./src/qrSvg.ts",
+      "default": "./src/qrSvg.ts"
+    }
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "keywords": [
+    "kazakhstan",
+    "eds",
+    "ecp",
+    "ncalayer",
+    "openncalayer",
+    "egov-mobile",
+    "qr-svg",
+    "unbatch-auth"
+  ],
+  "sideEffects": false
+}

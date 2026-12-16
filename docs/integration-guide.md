@@ -1,7 +1,7 @@
 # Integrating `unbatch-auth` into a Host Application
 
 `unbatch-auth` is intentionally product- and country-agnostic: it emits a canonical
-[`Principal`](../crates/unbatch-auth/src/principal.rs) and a stream of [`AuditEvent`](../crates/unbatch-auth/src/audit/mod.rs),
+[`Principal`](https://github.com/unbatch/unbatch-auth/blob/main/crates/unbatch-auth/src/principal.rs) and a stream of [`AuditEvent`](https://github.com/unbatch/unbatch-auth/blob/main/crates/unbatch-auth/src/audit/mod.rs),
 with **no hardcoded product domain types** and **no hardcoded regional `iin`/`bin` columns** in the core library.
 
 Host applications opt in to regional or domain attributes (such as `iin`, `bin`, `region_code`, or `tenant_id`)
@@ -32,7 +32,7 @@ purely at the application integration layer.
 
 ## 2. Fail-Fast Startup (`AuthConfig::validate` & `AuthService::try_new`)
 
-Always construct [`AuthService`](../crates/unbatch-auth/src/lib.rs) via `AuthService::try_new`, which invokes
+Always construct [`AuthService`](https://github.com/unbatch/unbatch-auth/blob/main/crates/unbatch-auth/src/lib.rs) via `AuthService::try_new`, which invokes
 `AuthConfig::validate()` to reject invalid timeouts, malformed cookie parameters, or empty issuers at boot:
 
 ```rust
@@ -94,7 +94,7 @@ let host_api = Router::new()
 let app: Router = mount_auth_routes(Router::new(), "/auth").merge(host_api).with_state(state);
 ```
 
-See [`crates/unbatch-auth/examples/axum_server.rs`](../crates/unbatch-auth/examples/axum_server.rs)
+See [`crates/unbatch-auth/examples/axum_server.rs`](https://github.com/unbatch/unbatch-auth/blob/main/crates/unbatch-auth/examples/axum_server.rs)
 for a runnable server and [`docs/http-api.md`](http-api.md) for every `/auth/*` endpoint.
 
 ### OIDC RP-Initiated Logout
@@ -206,7 +206,7 @@ pub fn map_principal_to_access_scope(
 }
 ```
 
-See also the runnable example in [`crates/unbatch-auth/examples/app_integration.rs`](../crates/unbatch-auth/examples/app_integration.rs).
+See also the runnable example in [`crates/unbatch-auth/examples/app_integration.rs`](https://github.com/unbatch/unbatch-auth/blob/main/crates/unbatch-auth/examples/app_integration.rs).
 
 ---
 

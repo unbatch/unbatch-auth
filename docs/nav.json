@@ -1,0 +1,26 @@
+{
+  "home": "index.md",
+  "sections": [
+    {
+      "title": "Overview",
+      "items": [
+        { "title": "Home", "file": "index.md", "slug": "" },
+        { "title": "Integration Guide", "file": "integration-guide.md", "slug": "integration-guide" },
+        { "title": "HTTP API Reference", "file": "http-api.md", "slug": "http-api" }
+      ]
+    },
+    {
+      "title": "Kazakhstan NCA EDS",
+      "items": [
+        { "title": "Browser Client Flows", "file": "kz-client-flows.md", "slug": "kz-client-flows" },
+        { "title": "Verification Backends", "file": "kz-eds-backends.md", "slug": "kz-eds-backends" }
+      ]
+    },
+    {
+      "title": "Security",
+      "items": [
+        { "title": "Threat Model", "file": "threat-model.md", "slug": "threat-model" }
+      ]
+    }
+  ]
+}

@@ -18,7 +18,7 @@ pub const DEFAULT_API_TOKEN_TOUCH_INTERVAL_SECS: i64 = 60;
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiTokenConfig {
-    /// Prefix prepended to newly generated raw tokens (default `"ubt_"`, products may set e.g. `"rcb_"`).
+    /// Prefix prepended to newly generated raw tokens (default `"ubt_"`, products may set e.g. `"app_"`).
     pub prefix: String,
     /// Maximum permitted expiry horizon in days when `expires_at` is set (default `3650`).
     pub max_expiry_days: u32,

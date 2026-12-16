@@ -23,6 +23,12 @@ use crate::tls::build_rustls_client_config;
 /// Reference SQL migration (`migrations/0001_init_auth.sql`) embedded at compile time.
 pub const INIT_MIGRATION_SQL: &str = include_str!("../../migrations/0001_init_auth.sql");
 
+/// Hardening SQL migration (`migrations/0002_audit_append_only_and_indexes.sql`) embedded at
+/// compile time: enforces append-only `auth_audit_log` immutability via trigger and adds the
+/// partial `idx_auth_sessions_revoked` index.
+pub const AUDIT_APPEND_ONLY_MIGRATION_SQL: &str =
+    include_str!("../../migrations/0002_audit_append_only_and_indexes.sql");
+
 /// Advisory transaction lock key serializing concurrent replica `run_migrations()` calls.
 const MIGRATION_ADVISORY_LOCK_KEY: i64 = 78_945_612_301;
 
@@ -163,18 +169,19 @@ impl PgAuthStore {
         Self { pool }
     }
 
-    /// Applies the embedded `0001_init_auth.sql` schema migration idempotently inside a
-    /// transaction serialized with `pg_advisory_xact_lock` (safe for concurrent replica startups).
+    /// Applies the embedded schema migrations (`0001_init_auth.sql` and
+    /// `0002_audit_append_only_and_indexes.sql`) idempotently inside a transaction serialized with
+    /// `pg_advisory_xact_lock` (safe for concurrent replica startups).
     ///
     /// # Errors
-    /// Returns [`AuthError::Storage`] if acquiring a connection or executing the migration fails.
+    /// Returns [`AuthError::Storage`] if acquiring a connection or executing a migration fails.
     pub async fn run_migrations(&self) -> Result<(), AuthError> {
         let mut client = self.pool.get().await.map_err(|e| AuthError::storage_with_source("pg pool error", e))?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
         tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_ADVISORY_LOCK_KEY]).await.map_err(map_pg_err)?;
-        tx.batch_execute(INIT_MIGRATION_SQL)
-            .await
-            .map_err(|e| AuthError::storage_with_source("pg migration failed", e))?;
+        for sql in [INIT_MIGRATION_SQL, AUDIT_APPEND_ONLY_MIGRATION_SQL] {
+            tx.batch_execute(sql).await.map_err(|e| AuthError::storage_with_source("pg migration failed", e))?;
+        }
         tx.commit().await.map_err(map_pg_err)?;
         Ok(())
     }

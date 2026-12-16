@@ -14,7 +14,8 @@ use axum::extract::{ConnectInfo, FromRef, FromRequestParts, Request, State};
 #[cfg(feature = "oidc")]
 use axum::http::header::LOCATION;
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, ORIGIN, PRAGMA, REFERER, RETRY_AFTER, SET_COOKIE, USER_AGENT,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, PRAGMA, REFERER, RETRY_AFTER, SET_COOKIE,
+    USER_AGENT,
 };
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -749,6 +750,82 @@ async fn verify_csrf_and_audit(
         return Err(AuthHttpError(err));
     }
     Ok(())
+}
+
+/// Verifies same-origin `Origin` (or fallback `Referer`) headers on state-changing requests
+/// against either an explicit `expected_origin` (e.g. `"https://app.example.com"`) or the
+/// request's `Host` header when `expected_origin` is `None`.
+///
+/// Fail-closed rules:
+/// - Rejects duplicate or non-UTF-8 `Origin` headers, duplicate `Referer` headers, and `Origin: null`.
+/// - Accepts only `http://` or `https://` origins without embedded userinfo (`@`) or whitespace.
+/// - Allows requests that omit both `Origin` and `Referer` (callers should pair this with
+///   CSRF token or `X-Requested-With` verification).
+/// - When `expected_origin` is `None`, requires a non-empty `Host` header matching the origin authority.
+///
+/// # Errors
+/// Returns [`AuthError::Config`] if `expected_origin` is malformed, or [`AuthError::Forbidden`]
+/// if the request origin check fails.
+pub fn verify_same_origin(headers: &HeaderMap, expected_origin: Option<&str>) -> Result<(), AuthError> {
+    let origin_headers: Vec<&HeaderValue> = headers.get_all(ORIGIN).iter().collect();
+    if origin_headers.len() > 1 {
+        return Err(AuthError::Forbidden("duplicate Origin headers rejected".into()));
+    }
+    let candidate = if let Some(v) = origin_headers.first() {
+        let s = v.to_str().map_err(|_| AuthError::Forbidden("invalid Origin header encoding".into()))?.trim();
+        if s.is_empty() { None } else { Some(s) }
+    } else {
+        let referer_headers: Vec<&HeaderValue> = headers.get_all(REFERER).iter().collect();
+        if referer_headers.len() > 1 {
+            return Err(AuthError::Forbidden("duplicate Referer headers rejected".into()));
+        }
+        referer_headers.first().and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty())
+    };
+
+    let Some(raw) = candidate else {
+        return Ok(());
+    };
+    if raw.eq_ignore_ascii_case("null") {
+        return Err(AuthError::Forbidden("cross-origin request with null Origin rejected".into()));
+    }
+    let Some((origin_scheme, origin_authority)) = extract_http_origin_parts(raw) else {
+        return Err(AuthError::Forbidden("invalid Origin/Referer header".into()));
+    };
+
+    if let Some(configured) = expected_origin.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((expected_scheme, expected_authority)) = extract_http_origin_parts(configured) else {
+            return Err(AuthError::config("invalid expected_origin configuration"));
+        };
+        if origin_scheme.eq_ignore_ascii_case(expected_scheme)
+            && origin_authority.eq_ignore_ascii_case(expected_authority)
+        {
+            return Ok(());
+        }
+        return Err(AuthError::Forbidden(format!(
+            "Origin '{origin_scheme}://{origin_authority}' does not match configured public origin"
+        )));
+    }
+
+    let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(AuthError::Forbidden("missing Host header for Origin validation".into()));
+    };
+    if origin_authority.eq_ignore_ascii_case(host) {
+        Ok(())
+    } else {
+        Err(AuthError::Forbidden(format!("cross-origin request from '{origin_authority}' rejected for host '{host}'")))
+    }
+}
+
+fn extract_http_origin_parts(url: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') || authority.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    Some((scheme, authority))
 }
 
 fn extract_origin_from_url(raw: &str) -> Option<String> {
@@ -2066,5 +2143,51 @@ where
     match finalize_session_json_response(&auth_state.service, &headers, &ctx, issued).await {
         Ok(resp) => resp,
         Err(err) => err.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_same_origin_enforces_host_or_expected_origin_and_fails_closed() {
+        let mut h = HeaderMap::new();
+        // Missing Origin and Referer is allowed (paired with CSRF token check).
+        assert!(verify_same_origin(&h, None).is_ok());
+
+        h.insert(HOST, HeaderValue::from_static("app.example.com:8443"));
+        h.insert(ORIGIN, HeaderValue::from_static("https://app.example.com:8443"));
+        assert!(verify_same_origin(&h, None).is_ok());
+
+        h.insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert!(verify_same_origin(&h, None).is_err());
+        assert!(verify_same_origin(&h, Some("https://evil.example")).is_ok());
+        assert!(verify_same_origin(&h, Some("http://evil.example")).is_err());
+        assert!(matches!(verify_same_origin(&h, Some("not-a-url")), Err(AuthError::Config { .. })));
+
+        // Null origin and embedded userinfo rejected.
+        h.insert(ORIGIN, HeaderValue::from_static("null"));
+        assert!(verify_same_origin(&h, None).is_err());
+        h.insert(ORIGIN, HeaderValue::from_static("https://app.example.com@evil.example"));
+        assert!(verify_same_origin(&h, None).is_err());
+
+        // Duplicate Origin headers rejected.
+        h.insert(ORIGIN, HeaderValue::from_static("https://app.example.com:8443"));
+        h.append(ORIGIN, HeaderValue::from_static("https://app.example.com:8443"));
+        assert!(verify_same_origin(&h, None).is_err());
+
+        // Missing Host fails closed when expected_origin is None.
+        let mut no_host = HeaderMap::new();
+        no_host.insert(ORIGIN, HeaderValue::from_static("https://app.example.com"));
+        assert!(verify_same_origin(&no_host, None).is_err());
+
+        // Fallback to Referer works and rejects duplicate Referer headers.
+        let mut ref_only = HeaderMap::new();
+        ref_only.insert(HOST, HeaderValue::from_static("app.example.com"));
+        ref_only.insert(REFERER, HeaderValue::from_static("https://app.example.com/login?next=/"));
+        assert!(verify_same_origin(&ref_only, None).is_ok());
+        ref_only.append(REFERER, HeaderValue::from_static("https://app.example.com/other"));
+        assert!(verify_same_origin(&ref_only, None).is_err());
     }
 }

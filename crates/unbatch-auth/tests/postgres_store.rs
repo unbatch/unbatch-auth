@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use unbatch_auth::audit::{AuditEvent, AuditEventType, AuditOutcome, AuditSink};
-use unbatch_auth::postgres::{INIT_MIGRATION_SQL, PgAuthStore};
+use unbatch_auth::postgres::{AUDIT_APPEND_ONLY_MIGRATION_SQL, INIT_MIGRATION_SQL, PgAuthStore};
 use unbatch_auth::{
     Amr, AuthError, AuthMethod, ChallengeStore, Principal, SessionRecord, SessionStore, UserRecord, UserStore,
 };
@@ -22,11 +22,25 @@ fn migration_sql_is_product_and_country_agnostic() {
     assert!(!INIT_MIGRATION_SQL.contains("mfa_pending"));
 
     // Core schema MUST NOT hardcode Kazakhstan-specific columns (`iin`, `bin`, `actor_iin`).
-    let sql_without_comments: String =
-        INIT_MIGRATION_SQL.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
+    let sql_without_comments: String = [INIT_MIGRATION_SQL, AUDIT_APPEND_ONLY_MIGRATION_SQL]
+        .into_iter()
+        .flat_map(str::lines)
+        .filter(|l| !l.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(!sql_without_comments.contains("actor_iin"));
     assert!(!sql_without_comments.contains("iin "));
     assert!(!sql_without_comments.contains("bin "));
+
+    // Append-only audit trigger and revoked-session partial index hardening migration.
+    assert!(AUDIT_APPEND_ONLY_MIGRATION_SQL.contains("CREATE OR REPLACE FUNCTION auth_audit_log_prevent_mutation()"));
+    assert!(
+        AUDIT_APPEND_ONLY_MIGRATION_SQL
+            .contains("DROP TRIGGER IF EXISTS trg_auth_audit_log_append_only ON auth_audit_log")
+    );
+    assert!(AUDIT_APPEND_ONLY_MIGRATION_SQL.contains("BEFORE UPDATE OR DELETE ON auth_audit_log"));
+    assert!(AUDIT_APPEND_ONLY_MIGRATION_SQL.contains("CREATE INDEX IF NOT EXISTS idx_auth_sessions_revoked"));
+    assert!(AUDIT_APPEND_ONLY_MIGRATION_SQL.contains("WHERE revoked_at IS NOT NULL"));
 }
 
 #[tokio::test]
@@ -333,6 +347,19 @@ async fn live_postgres_store_roundtrip_and_atomic_challenge_consume() {
     })
     .await
     .expect("reconnected LISTEN subscriber must resume evicting sessions");
+
+    // Append-only trigger on `auth_audit_log` must reject UPDATE and DELETE attempts.
+    assert!(
+        admin_client
+            .execute("UPDATE auth_audit_log SET outcome = 'tampered' WHERE actor_user_id = $1", &[&uid])
+            .await
+            .is_err(),
+        "append-only trigger must reject UPDATE on auth_audit_log"
+    );
+    assert!(
+        admin_client.execute("DELETE FROM auth_audit_log WHERE actor_user_id = $1", &[&uid]).await.is_err(),
+        "append-only trigger must reject DELETE on auth_audit_log"
+    );
 
     admin_driver.abort();
     listener.abort();

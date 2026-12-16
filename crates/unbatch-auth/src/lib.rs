@@ -59,8 +59,7 @@ pub mod __kz_parse {
     pub use crate::kz_parse::iin_bin::*;
 }
 
-#[cfg(any(feature = "oidc", feature = "ldap", feature = "cef", feature = "kz", feature = "postgres"))]
-pub(crate) mod tls;
+pub mod tls;
 
 #[cfg(feature = "postgres")]
 pub mod postgres;

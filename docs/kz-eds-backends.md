@@ -3,9 +3,9 @@
 `unbatch-auth` decouples the authentication protocol (structured v1 JSON challenges, single-use
 atomic replay defense, origin binding, mod-11 IIN/BIN validation, BIN allowlists, NCALayer and
 eGov Mobile QR flows, document signature verification, and CEF audit) from the underlying
-cryptographic verification engine via the [`KzEdsVerifier`](../crates/unbatch-auth/src/providers/kz/mod.rs) trait.
+cryptographic verification engine via the [`KzEdsVerifier`](https://github.com/unbatch/unbatch-auth/blob/main/crates/unbatch-auth/src/providers/kz/mod.rs) trait.
 
-Every backend receives a single per-call [`KzVerifyOptions`](../crates/unbatch-auth/src/providers/kz/mod.rs)
+Every backend receives a single per-call [`KzVerifyOptions`](https://github.com/unbatch/unbatch-auth/blob/main/crates/unbatch-auth/src/providers/kz/mod.rs)
 policy (`policy: KzKeyUsagePolicy`, `revocation_mode: RevocationMode`, `fail_closed_revocation: bool`),
 eliminating split-brain configuration between `AuthService` and the backend adapter.
 

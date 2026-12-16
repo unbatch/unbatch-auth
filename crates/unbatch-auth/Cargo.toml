@@ -26,6 +26,9 @@ cef = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-pki-types", "dep:webpki-roo
 axum = ["dep:axum", "dep:cookie"]
 postgres = ["dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
 api-tokens = []
+# Opt-in post-quantum (`X25519MLKEM768`) `aws-lc-rs` crypto provider and fallback when no
+# process-global `rustls::crypto::CryptoProvider` is installed. Default remains zero-CMake `ring`.
+tls-aws-lc-rs = ["dep:rustls", "rustls/aws_lc_rs", "rustls/prefer-post-quantum", "tokio-rustls?/aws_lc_rs", "ldap3?/tls-rustls-aws-lc-rs"]
 test-utils = []
 
 [dependencies]

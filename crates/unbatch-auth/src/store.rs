@@ -12,7 +12,9 @@ use crate::principal::{SessionRecord, UserRecord};
 #[cfg(feature = "api-tokens")]
 use crate::api_tokens::{ApiTokenRecord, ApiTokenStore};
 
-const MEMORY_STORE_EVICT_THRESHOLD: usize = 10_000;
+/// Default hard cardinality cap on active sessions and challenges retained by [`MemoryAuthStore`].
+pub const MAX_MEMORY_ENTRIES: usize = 10_000;
+const MEMORY_EVICT_THROTTLE_SECS: i64 = 1;
 
 /// Typed active challenge record stored in [`ChallengeStore`].
 ///
@@ -244,23 +246,45 @@ struct ChallengeEntry {
     expires_at: i64,
 }
 
+#[derive(Debug)]
+struct BoundedMap<V> {
+    entries: HashMap<String, V>,
+    last_evict_unix: i64,
+}
+
+impl<V> Default for BoundedMap<V> {
+    fn default() -> Self {
+        Self { entries: HashMap::new(), last_evict_unix: i64::MIN }
+    }
+}
+
 /// Always-available thread-safe in-memory implementation of [`UserStore`], [`SessionStore`],
 /// and [`ChallengeStore`]. Ideal for unit/integration tests and single-node demo modes.
-#[derive(Default)]
+///
+/// Active sessions and challenges are bounded by a hard fail-closed cardinality cap
+/// (default [`MAX_MEMORY_ENTRIES`]) so memory usage stays bounded under flood traffic.
 pub struct MemoryAuthStore {
+    max_entries: usize,
     users: RwLock<HashMap<String, UserRecord>>,
-    sessions: RwLock<HashMap<String, SessionRecord>>,
-    challenges: RwLock<HashMap<String, ChallengeEntry>>,
+    sessions: RwLock<BoundedMap<SessionRecord>>,
+    challenges: RwLock<BoundedMap<ChallengeEntry>>,
     #[cfg(feature = "api-tokens")]
     api_tokens: RwLock<HashMap<String, ApiTokenRecord>>,
+}
+
+impl Default for MemoryAuthStore {
+    fn default() -> Self {
+        Self::with_max_entries(MAX_MEMORY_ENTRIES)
+    }
 }
 
 impl fmt::Debug for MemoryAuthStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemoryAuthStore")
+            .field("max_entries", &self.max_entries)
             .field("users_count", &self.users.read().map_or(0, |g| g.len()))
-            .field("sessions_count", &self.sessions.read().map_or(0, |g| g.len()))
-            .field("challenges_count", &self.challenges.read().map_or(0, |g| g.len()))
+            .field("sessions_count", &self.sessions.read().map_or(0, |g| g.entries.len()))
+            .field("challenges_count", &self.challenges.read().map_or(0, |g| g.entries.len()))
             .finish_non_exhaustive()
     }
 }
@@ -269,6 +293,20 @@ impl MemoryAuthStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an in-memory store enforcing a custom hard cardinality cap (clamped to at least
+    /// `1`) on retained sessions and challenges.
+    #[must_use]
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            users: RwLock::new(HashMap::new()),
+            sessions: RwLock::new(BoundedMap::default()),
+            challenges: RwLock::new(BoundedMap::default()),
+            #[cfg(feature = "api-tokens")]
+            api_tokens: RwLock::new(HashMap::new()),
+        }
     }
 }
 
@@ -536,17 +574,23 @@ impl UserStore for MemoryAuthStore {
 impl SessionStore for MemoryAuthStore {
     async fn create_session(&self, session: SessionRecord) -> Result<(), AuthError> {
         let mut guard = self.sessions.write().map_err(|_| AuthError::storage("lock poisoned"))?;
-        if guard.len() >= MEMORY_STORE_EVICT_THRESHOLD {
+        if !guard.entries.contains_key(&session.session_id) && guard.entries.len() >= self.max_entries {
             let now = now_unix_secs();
-            guard.retain(|_, s| s.is_active_at(now));
+            if now.saturating_sub(guard.last_evict_unix) >= MEMORY_EVICT_THROTTLE_SECS {
+                guard.entries.retain(|_, s| s.is_active_at(now));
+                guard.last_evict_unix = now;
+            }
+            if guard.entries.len() >= self.max_entries {
+                return Err(AuthError::storage("in-memory store capacity exceeded"));
+            }
         }
-        guard.insert(session.session_id.clone(), session);
+        guard.entries.insert(session.session_id.clone(), session);
         Ok(())
     }
 
     async fn find_by_token_hash(&self, token_hash: &str) -> Result<Option<SessionRecord>, AuthError> {
         let guard = self.sessions.read().map_err(|_| AuthError::storage("lock poisoned"))?;
-        Ok(guard.values().find(|s| s.token_hash == token_hash).cloned())
+        Ok(guard.entries.values().find(|s| s.token_hash == token_hash).cloned())
     }
 
     async fn touch_session(
@@ -556,7 +600,7 @@ impl SessionStore for MemoryAuthStore {
         idle_expires_at: i64,
     ) -> Result<bool, AuthError> {
         let mut guard = self.sessions.write().map_err(|_| AuthError::storage("lock poisoned"))?;
-        if let Some(s) = guard.get_mut(session_id)
+        if let Some(s) = guard.entries.get_mut(session_id)
             && s.is_active_at(last_seen_at)
         {
             s.last_seen_at = last_seen_at;
@@ -569,10 +613,11 @@ impl SessionStore for MemoryAuthStore {
 
     async fn revoke_session(&self, session_id: &str, revoked_at: i64) -> Result<bool, AuthError> {
         let mut guard = self.sessions.write().map_err(|_| AuthError::storage("lock poisoned"))?;
-        if let Some(s) = guard.get_mut(session_id)
+        if let Some(s) = guard.entries.get_mut(session_id)
             && s.revoked_at.is_none()
         {
             s.revoked_at = Some(revoked_at);
+            guard.last_evict_unix = i64::MIN;
             return Ok(true);
         }
         Ok(false)
@@ -585,11 +630,12 @@ impl SessionStore for MemoryAuthStore {
         now_unix: i64,
     ) -> Result<bool, AuthError> {
         let mut guard = self.sessions.write().map_err(|_| AuthError::storage("lock poisoned"))?;
-        if let Some(s) = guard.get_mut(session_id)
+        if let Some(s) = guard.entries.get_mut(session_id)
             && s.user_id == user_id
             && s.is_active_at(now_unix)
         {
             s.revoked_at = Some(now_unix);
+            guard.last_evict_unix = i64::MIN;
             return Ok(true);
         }
         Ok(false)
@@ -598,11 +644,14 @@ impl SessionStore for MemoryAuthStore {
     async fn revoke_all_user_sessions(&self, user_id: &str, revoked_at: i64) -> Result<u64, AuthError> {
         let mut guard = self.sessions.write().map_err(|_| AuthError::storage("lock poisoned"))?;
         let mut count = 0u64;
-        for s in guard.values_mut() {
+        for s in guard.entries.values_mut() {
             if s.user_id == user_id && s.revoked_at.is_none() {
                 s.revoked_at = Some(revoked_at);
                 count += 1;
             }
+        }
+        if count > 0 {
+            guard.last_evict_unix = i64::MIN;
         }
         Ok(count)
     }
@@ -615,20 +664,24 @@ impl SessionStore for MemoryAuthStore {
     ) -> Result<u64, AuthError> {
         let mut guard = self.sessions.write().map_err(|_| AuthError::storage("lock poisoned"))?;
         let mut count = 0u64;
-        for s in guard.values_mut() {
+        for s in guard.entries.values_mut() {
             if s.user_id == user_id && s.session_id != keep_session_id && s.revoked_at.is_none() {
                 s.revoked_at = Some(revoked_at);
                 count += 1;
             }
+        }
+        if count > 0 {
+            guard.last_evict_unix = i64::MIN;
         }
         Ok(count)
     }
 
     async fn purge_expired(&self, now_unix: i64) -> Result<u64, AuthError> {
         let mut guard = self.sessions.write().map_err(|_| AuthError::storage("lock poisoned"))?;
-        let before = guard.len();
-        guard.retain(|_, s| s.is_active_at(now_unix));
-        Ok(u64::try_from(before.saturating_sub(guard.len())).unwrap_or(u64::MAX))
+        let before = guard.entries.len();
+        guard.entries.retain(|_, s| s.is_active_at(now_unix));
+        guard.last_evict_unix = i64::MIN;
+        Ok(u64::try_from(before.saturating_sub(guard.entries.len())).unwrap_or(u64::MAX))
     }
 }
 
@@ -643,11 +696,17 @@ impl ChallengeStore for MemoryAuthStore {
         expires_at: i64,
     ) -> Result<(), AuthError> {
         let mut guard = self.challenges.write().map_err(|_| AuthError::storage("lock poisoned"))?;
-        if guard.len() >= MEMORY_STORE_EVICT_THRESHOLD {
+        if !guard.entries.contains_key(id) && guard.entries.len() >= self.max_entries {
             let now = now_unix_secs();
-            guard.retain(|_, e| e.expires_at > now);
+            if now.saturating_sub(guard.last_evict_unix) >= MEMORY_EVICT_THROTTLE_SECS {
+                guard.entries.retain(|_, e| e.expires_at > now);
+                guard.last_evict_unix = now;
+            }
+            if guard.entries.len() >= self.max_entries {
+                return Err(AuthError::storage("in-memory store capacity exceeded"));
+            }
         }
-        guard.insert(
+        guard.entries.insert(
             id.to_owned(),
             ChallengeEntry { kind: kind.to_owned(), status: status.to_owned(), attempts: 0, payload, expires_at },
         );
@@ -657,7 +716,7 @@ impl ChallengeStore for MemoryAuthStore {
     async fn get_challenge(&self, id: &str, kind: &str) -> Result<Option<ChallengeRecord>, AuthError> {
         let guard = self.challenges.read().map_err(|_| AuthError::storage("lock poisoned"))?;
         let now = now_unix_secs();
-        match guard.get(id) {
+        match guard.entries.get(id) {
             Some(entry) if entry.kind == kind && entry.expires_at > now => Ok(Some(ChallengeRecord {
                 payload: entry.payload.clone(),
                 status: entry.status.clone(),
@@ -671,10 +730,10 @@ impl ChallengeStore for MemoryAuthStore {
     async fn consume_challenge_once(&self, id: &str, kind: &str) -> Result<Option<Value>, AuthError> {
         let mut guard = self.challenges.write().map_err(|_| AuthError::storage("lock poisoned"))?;
         let now = now_unix_secs();
-        if guard.get(id).is_none_or(|entry| entry.kind != kind) {
+        if guard.entries.get(id).is_none_or(|entry| entry.kind != kind) {
             return Ok(None);
         }
-        let Some(entry) = guard.remove(id) else {
+        let Some(entry) = guard.entries.remove(id) else {
             return Ok(None);
         };
         if entry.expires_at > now { Ok(Some(entry.payload)) } else { Ok(None) }
@@ -690,7 +749,7 @@ impl ChallengeStore for MemoryAuthStore {
     ) -> Result<bool, AuthError> {
         let mut guard = self.challenges.write().map_err(|_| AuthError::storage("lock poisoned"))?;
         let now = now_unix_secs();
-        if let Some(entry) = guard.get_mut(id)
+        if let Some(entry) = guard.entries.get_mut(id)
             && entry.kind == kind
             && entry.expires_at > now
             && entry.status == expected_status
@@ -710,30 +769,31 @@ impl ChallengeStore for MemoryAuthStore {
     ) -> Result<Option<(Value, u32)>, AuthError> {
         let mut guard = self.challenges.write().map_err(|_| AuthError::storage("lock poisoned"))?;
         let now = now_unix_secs();
-        let Some(entry) = guard.get_mut(id) else {
+        let Some(entry) = guard.entries.get_mut(id) else {
             return Ok(None);
         };
         if entry.kind != kind || entry.expires_at <= now {
             return Ok(None);
         }
         if max_attempts > 0 && entry.attempts >= max_attempts {
-            guard.remove(id);
+            guard.entries.remove(id);
             return Ok(None);
         }
         let next = entry.attempts.saturating_add(1);
         entry.attempts = next;
         let snapshot = entry.payload.clone();
         if max_attempts > 0 && next >= max_attempts {
-            guard.remove(id);
+            guard.entries.remove(id);
         }
         Ok(Some((snapshot, next)))
     }
 
     async fn purge_expired(&self, now_unix: i64) -> Result<u64, AuthError> {
         let mut guard = self.challenges.write().map_err(|_| AuthError::storage("lock poisoned"))?;
-        let before = guard.len();
-        guard.retain(|_, e| e.expires_at > now_unix);
-        Ok(u64::try_from(before.saturating_sub(guard.len())).unwrap_or(u64::MAX))
+        let before = guard.entries.len();
+        guard.entries.retain(|_, e| e.expires_at > now_unix);
+        guard.last_evict_unix = i64::MIN;
+        Ok(u64::try_from(before.saturating_sub(guard.entries.len())).unwrap_or(u64::MAX))
     }
 }
 
@@ -1010,5 +1070,62 @@ mod tests {
         assert!(matches!(s.has_user_with_role("admin").await, Err(AuthError::Storage { .. })));
         assert!(matches!(s.clear_totp("u1").await, Err(AuthError::Storage { .. })));
         assert!(matches!(s.revoke_other_user_sessions("u1", "s1", 100).await, Err(AuthError::Storage { .. })));
+    }
+
+    #[tokio::test]
+    async fn memory_store_enforces_hard_capacity_cap_and_recovers_after_expiry() {
+        let store = MemoryAuthStore::with_max_entries(2);
+        let now = now_unix_secs();
+
+        let mk_session = |sid: &str, exp: i64| {
+            let principal = Principal::new("u1", "u1", "alice", AuthMethod::Local, vec![Amr::Pwd], sid, now, exp);
+            SessionRecord::new(sid, format!("hash-{sid}"), "u1", principal, now, exp, exp)
+        };
+
+        // Fill sessions to capacity with one short-lived (2s, avoids 1s boundary flake) and one long-lived session.
+        let short_exp = now + 2;
+        store.create_session(mk_session("s1", short_exp)).await.unwrap();
+        store.create_session(mk_session("s2", now + 600)).await.unwrap();
+
+        // New distinct session at capacity must fail closed with Storage error.
+        let err = store.create_session(mk_session("s3", now + 600)).await.unwrap_err();
+        assert!(
+            matches!(&err, AuthError::Storage { message, .. } if message.contains("capacity exceeded")),
+            "expected capacity exceeded Storage error, got: {err:?}"
+        );
+        assert!(store.find_by_token_hash("hash-s3").await.unwrap().is_none());
+
+        // Fill challenges to capacity with one short-lived (1s) and one long-lived challenge.
+        store.put_challenge("c1", "mfa", "pending", serde_json::json!({}), short_exp).await.unwrap();
+        store.put_challenge("c2", "mfa", "pending", serde_json::json!({}), now + 600).await.unwrap();
+
+        // New distinct challenge at capacity must fail closed with Storage error.
+        let ch_err = store.put_challenge("c3", "mfa", "pending", serde_json::json!({}), now + 600).await.unwrap_err();
+        assert!(
+            matches!(&ch_err, AuthError::Storage { message, .. } if message.contains("capacity exceeded")),
+            "expected capacity exceeded Storage error, got: {ch_err:?}"
+        );
+        assert!(store.get_challenge("c3", "mfa").await.unwrap().is_none());
+
+        // Wait until `short_exp` has elapsed (`now_unix_secs() >= short_exp`) so expiry sweeps
+        // reclaim `s1` and `c1` and new inserts succeed again.
+        while now_unix_secs() < short_exp {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        store.create_session(mk_session("s3", now + 600)).await.unwrap();
+        assert!(store.find_by_token_hash("hash-s1").await.unwrap().is_none());
+        assert!(store.find_by_token_hash("hash-s2").await.unwrap().is_some());
+        assert!(store.find_by_token_hash("hash-s3").await.unwrap().is_some());
+
+        store.put_challenge("c3", "mfa", "pending", serde_json::json!({}), now + 600).await.unwrap();
+        assert!(store.get_challenge("c1", "mfa").await.unwrap().is_none());
+        assert!(store.get_challenge("c2", "mfa").await.unwrap().is_some());
+        assert!(store.get_challenge("c3", "mfa").await.unwrap().is_some());
+
+        // Revoking an active session immediately permits reclamation even within the same second.
+        assert!(store.revoke_session("s2", now_unix_secs()).await.unwrap());
+        store.create_session(mk_session("s4", now + 600)).await.unwrap();
+        assert!(store.find_by_token_hash("hash-s4").await.unwrap().is_some());
     }
 }
