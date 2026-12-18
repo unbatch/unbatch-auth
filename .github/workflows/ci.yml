@@ -68,6 +68,39 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Leak & IP hygiene check
+        run: |
+          set -euo pipefail
+
+          bad_files="$(
+            git -c core.quotepath=false ls-files \
+              | grep -Ei '(^|/)\.env($|\.)|\.priv\.json$|\.lic$|\.p12$|\.key$|(^|/)contacts\.json$' \
+              | grep -Eiv '(^|/)\.env\.example$' \
+              || true
+          )"
+          if [ -n "$bad_files" ]; then
+            echo "::error::Forbidden secret/key/PII files tracked in git:"
+            echo "$bad_files"
+            exit 1
+          fi
+
+          pattern='cfat_[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|[a-f0-9]{32}(\.[a-z0-9-]+)?\.r2\.cloudflarestorage\.com|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|ed25519_priv|slh_dsa_priv' # leak-guard: allow
+
+          set +e
+          raw_leaks="$(git grep -n -I -E -i -e "$pattern" -- . ':(exclude)*.lock')"
+          rc=$?
+          set -e
+          if [ "$rc" -gt 1 ]; then
+            echo "::error::git grep failed with exit code $rc"
+            exit "$rc"
+          fi
+          leaks="$(printf '%s\n' "$raw_leaks" | grep -v 'leak-guard: allow' | grep -v '^$' || true)"
+          if [ -n "$leaks" ]; then
+            echo "::error::Leak & IP hygiene check failed:"
+            echo "$leaks"
+            exit 1
+          fi
+          echo "Leak & IP hygiene check passed."
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check
