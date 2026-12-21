@@ -785,6 +785,7 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[expect(clippy::too_many_lines, reason = "end-to-end mock UDS roundtrip covering all worker RPCs")]
     #[tokio::test]
     async fn unix_domain_socket_roundtrip_health_signing_reload_and_verify() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
