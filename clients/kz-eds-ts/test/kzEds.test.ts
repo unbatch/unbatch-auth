@@ -102,7 +102,7 @@ describe('kzEds pure helpers', () => {
     expect(normalizeCmsBase64(pem)).toBe('MIIBIjANBgkqhkiG');
   });
 
-  test('buildNcaLayerSignRequest sets clientAuth EKU OID and locale', () => {
+  test('buildNcaLayerSignRequest sets clientAuth EKU OID, locale, and encapsulate defaults/override', () => {
     const req = buildNcaLayerSignRequest('AQID', 'kk');
     expect(req.module).toBe('kz.gov.pki.knca.basics');
     expect(req.method).toBe('sign');
@@ -111,6 +111,19 @@ describe('kzEds pure helpers', () => {
     expect(req.args.format).toBe('cms');
     expect(req.args.signingParams.encapsulate).toBe(true);
     expect(req.args.signerParams.extKeyUsageOids).toEqual([CLIENT_AUTH_EKU_OID]);
+
+    // Options object without encapsulate keeps default `true`
+    const reqDefaultOpts = buildNcaLayerSignRequest('AQID', { locale: 'en' });
+    expect(reqDefaultOpts.args.signingParams.encapsulate).toBe(true);
+
+    // Explicit `encapsulate: false` enables detached CMS document signing
+    const reqDetached = buildNcaLayerSignRequest('AQID', {
+      locale: 'ru',
+      encapsulate: false,
+      extKeyUsageOids: ['1.3.6.1.5.5.7.3.4'],
+    });
+    expect(reqDetached.args.signingParams.encapsulate).toBe(false);
+    expect(reqDetached.args.signerParams.extKeyUsageOids).toEqual(['1.3.6.1.5.5.7.3.4']);
   });
 
   test('isSafeEgovDeepLink permits mobileSign/https and rejects javascript/data/http', () => {
@@ -159,8 +172,29 @@ describe('signWithNcaLayer (WebSocket protocol)', () => {
     });
     const ws2 = MockWebSocket.instances[0];
     ws2.emitOpen();
+    expect(JSON.parse(ws2.sent[0]).args.signingParams.encapsulate).toBe(true);
     ws2.emitMessage({ status: true, body: { result: ['  RVJSVA==  '] } });
     expect(await p2).toBe('RVJSVA==');
+  });
+
+  test('propagates encapsulate: false through signWithNcaLayer for detached CMS signing', async () => {
+    MockWebSocket.reset();
+    const pDetached = signWithNcaLayer('cGRmLWhhc2g=', {
+      locale: 'kk',
+      encapsulate: false,
+      extKeyUsageOids: ['1.3.6.1.5.5.7.3.4'],
+      WebSocketImpl: MockWebSocket as unknown as typeof WebSocket,
+    });
+    const ws = MockWebSocket.instances[0];
+    ws.emitOpen();
+    expect(ws.sent.length).toBe(1);
+    const sentReq = JSON.parse(ws.sent[0]);
+    expect(sentReq.args.data).toBe('cGRmLWhhc2g=');
+    expect(sentReq.args.locale).toBe('kk');
+    expect(sentReq.args.signingParams.encapsulate).toBe(false);
+    expect(sentReq.args.signerParams.extKeyUsageOids).toEqual(['1.3.6.1.5.5.7.3.4']);
+    ws.emitMessage({ status: true, body: { result: 'REVUQUNIRUQ=' } });
+    expect(await pDetached).toBe('REVUQUNIRUQ=');
   });
 
   test('supports legacy code=200 responseObject and maps cancel/error/unavailable/abort', async () => {
@@ -269,6 +303,39 @@ describe('loginWithNcaLayer & eGov Mobile QR end-to-end flows', () => {
     const h = calls[0].headers as Record<string, string>;
     expect(h['X-Requested-With']).toBe('fetch');
     expect(h['X-CSRF-Token']).toBe('csrf-123');
+    // Default encapsulate inside loginWithNcaLayer must remain true.
+    expect(JSON.parse(MockWebSocket.instances[0].sent[0]).args.signingParams.encapsulate).toBe(true);
+  });
+
+  test('loginWithNcaLayer forwards encapsulate: false to signWithNcaLayer when explicitly set', async () => {
+    MockWebSocket.reset();
+    const mockFetch: typeof fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/ncalayer/challenge')) {
+        return jsonResponse({ challenge_id: 'ch-det', payload_b64: 'cGF5bG9hZA==', expires_at: 9_999_999_999 });
+      }
+      if (url.endsWith('/ncalayer/verify')) {
+        return jsonResponse(SAMPLE_PRINCIPAL);
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    const principal = await loginWithNcaLayer({
+      encapsulate: false,
+      fetchImpl: mockFetch,
+      WebSocketImpl: MockWebSocket as unknown as typeof WebSocket,
+      onStage: (s) => {
+        if (s === 'signing') {
+          queueMicrotask(() => {
+            const ws = MockWebSocket.instances[0];
+            ws.emitOpen();
+            ws.emitMessage({ status: true, body: { result: 'REVUQUNIRUQ=' } });
+          });
+        }
+      },
+    });
+    expect(principal).toEqual(SAMPLE_PRINCIPAL);
+    expect(JSON.parse(MockWebSocket.instances[0].sent[0]).args.signingParams.encapsulate).toBe(false);
   });
 
   test('startEgovQrSession + pollEgovQrUntilAuth handles pending -> 429 -> verified -> exchange', async () => {

@@ -64,6 +64,15 @@ pub mod tls;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
+#[cfg(feature = "redb")]
+pub mod redb_store;
+
+#[cfg(feature = "redis")]
+pub mod redis_store;
+
+#[cfg(feature = "scim")]
+pub mod scim;
+
 #[cfg(feature = "axum")]
 pub mod http_axum;
 
@@ -92,11 +101,32 @@ pub use crate::providers::LdapProviderResolver;
 pub use crate::providers::OidcProviderResolver;
 #[cfg(feature = "local")]
 pub use crate::providers::local::{BootstrapAdminConfig, PasswordPolicy};
+#[cfg(feature = "saml")]
+pub use crate::providers::saml::{
+    SamlAuthnRequest, SamlBinding, SamlProvider, SamlProviderConfig, SamlProviderResolver, SamlVerifiedIdentity,
+};
+#[cfg(feature = "webauthn")]
+pub use crate::providers::webauthn::{
+    AssertionOutcome, CoseAlgorithm, MemoryWebAuthnStore, VerifiedAssertion, WebAuthnConfig, WebAuthnCredentialRecord,
+    WebAuthnCredentialStore, WebAuthnProvider,
+};
 pub use crate::rate_limit::{RateLimitConfig, RateLimiter};
+#[cfg(feature = "redb")]
+pub use crate::redb_store::RedbAuthStore;
+#[cfg(feature = "redis")]
+pub use crate::redis_store::{RedisAuthConfig, RedisAuthStore};
+#[cfg(all(feature = "scim", feature = "axum"))]
+pub use crate::scim::scim_router;
+#[cfg(feature = "scim")]
+pub use crate::scim::{
+    MemoryScimGroupStore, ScimCaller, ScimConfig, ScimError, ScimGroupRecord, ScimGroupStore, ScimService,
+};
 pub use crate::store::{ChallengeRecord, ChallengeStore, MemoryAuthStore, SessionStore, UserStore};
 
 #[cfg(feature = "kz")]
 pub use crate::error::KzRejectCode;
+#[cfg(feature = "kz")]
+pub use crate::providers::kz::kalkan_ipc::{KalkanSignedOutput, KalkanWorkerHealth};
 
 #[cfg(feature = "totp")]
 const MFA_CHALLENGE_KIND: &str = "mfa_totp_pending";

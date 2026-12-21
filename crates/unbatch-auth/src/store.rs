@@ -148,6 +148,19 @@ pub trait UserStore: Send + Sync {
     async fn replace_recovery_hashes(&self, user_id: &str, hashes: Vec<String>) -> Result<(), AuthError>;
     /// Atomically consumes a matching recovery hash entry, returning `true` if removed.
     async fn consume_recovery_hash(&self, user_id: &str, hash_entry: &str) -> Result<bool, AuthError>;
+
+    /// Lists users ordered deterministically by `(created_at, id)` for directory pagination (e.g. SCIM 2.0).
+    /// Returns `(page_items, total_count)`.
+    async fn list_users(&self, offset: usize, limit: usize) -> Result<(Vec<UserRecord>, usize), AuthError> {
+        let _ = (offset, limit);
+        Err(AuthError::storage("UserStore::list_users is not implemented by this store"))
+    }
+
+    /// Permanently deletes a user record by `user_id`, returning `true` if the user existed.
+    async fn delete_user(&self, user_id: &str) -> Result<bool, AuthError> {
+        let _ = user_id;
+        Err(AuthError::storage("UserStore::delete_user is not implemented by this store"))
+    }
 }
 
 /// Persistent session store storing only `SHA-256(token)` hashes.
@@ -567,6 +580,20 @@ impl UserStore for MemoryAuthStore {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    async fn list_users(&self, offset: usize, limit: usize) -> Result<(Vec<UserRecord>, usize), AuthError> {
+        let guard = self.users.read().map_err(|_| AuthError::storage("lock poisoned"))?;
+        let mut all: Vec<UserRecord> = guard.values().cloned().collect();
+        all.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        let total = all.len();
+        let page = all.into_iter().skip(offset).take(limit).collect();
+        Ok((page, total))
+    }
+
+    async fn delete_user(&self, user_id: &str) -> Result<bool, AuthError> {
+        let mut guard = self.users.write().map_err(|_| AuthError::storage("lock poisoned"))?;
+        Ok(guard.remove(user_id).is_some())
     }
 }
 

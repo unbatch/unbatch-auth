@@ -16,6 +16,9 @@ use crate::providers::kz::{KzEdsVerifier, KzKeyUsagePolicy, KzVerifiedCert, KzVe
 pub const KALKAN_IPC_PROTOCOL_VERSION: u8 = 1;
 /// Hard wire limit on IPC request/response frames (2 MiB).
 pub const MAX_KALKAN_IPC_FRAME_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum raw input size for `sign_cms` / `sign_xml` (1,408 KiB), guaranteeing headroom for
+/// 4/3 Base64 expansion, CMS/XML signature envelope, TSA token, and JSON framing inside 2 MiB.
+pub const MAX_KALKAN_SIGN_INPUT_BYTES: usize = 1_408 * 1024;
 /// Maximum initial pre-allocation when reading a response frame incrementally (64 KiB).
 #[cfg(unix)]
 const INITIAL_READ_CAP_BYTES: usize = 64 * 1024;
@@ -27,9 +30,36 @@ fn default_wire_version() -> u8 {
 /// Health status reported by `unbatch-kalkan-worker`.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "public worker health DTO exposes independent readiness flags")]
 pub struct KalkanWorkerHealth {
     pub library_loaded: bool,
     pub crl_loaded: bool,
+    pub crl_count: usize,
+    pub signing_ready: bool,
+    pub tsa_configured: bool,
+}
+
+/// Output returned by server-side signing operations ([`KalkanWorkerVerifier::sign_cms`]
+/// and [`KalkanWorkerVerifier::sign_xml`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KalkanSignedOutput {
+    /// Decoded signature bytes (DER-encoded CMS for `sign_cms`, UTF-8 signed XML bytes for `sign_xml`).
+    pub signature: Vec<u8>,
+    /// Standard Base64 encoding of `signature`.
+    pub signature_b64: String,
+    /// Optional Unix timestamp (seconds) extracted from an embedded TSA token when `with_timestamp` was requested.
+    pub tsa_time_unix: Option<i64>,
+}
+
+impl KalkanSignedOutput {
+    /// Interprets [`Self::signature`] as UTF-8 text (convenience helper for `sign_xml` outputs).
+    ///
+    /// # Errors
+    /// Returns [`std::str::Utf8Error`] if the raw signature bytes are not valid UTF-8.
+    pub fn as_utf8(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.signature)
+    }
 }
 
 /// Wire request sent over Unix Domain Socket to `unbatch-kalkan-worker`.
@@ -51,6 +81,29 @@ pub(crate) enum KalkanWorkerRequest {
         policy: KzKeyUsagePolicy,
         revocation_mode: RevocationMode,
     },
+    SignCms {
+        #[serde(default = "default_wire_version")]
+        v: u8,
+        payload_b64: String,
+        detached: bool,
+        with_timestamp: bool,
+    },
+    SignXml {
+        #[serde(default = "default_wire_version")]
+        v: u8,
+        xml: String,
+        #[serde(default)]
+        sign_node_id: Option<String>,
+        #[serde(default)]
+        parent_sign_node: Option<String>,
+        #[serde(default)]
+        parent_namespace: Option<String>,
+        with_timestamp: bool,
+    },
+    ReloadCrl {
+        #[serde(default = "default_wire_version")]
+        v: u8,
+    },
     Health {
         #[serde(default = "default_wire_version")]
         v: u8,
@@ -65,6 +118,18 @@ pub(crate) enum KalkanWorkerResponse {
         #[serde(default = "default_wire_version")]
         v: u8,
         cert: KzVerifiedCert,
+    },
+    Signed {
+        #[serde(default = "default_wire_version")]
+        v: u8,
+        signature_b64: String,
+        #[serde(default)]
+        tsa_time_unix: Option<i64>,
+    },
+    CrlReloaded {
+        #[serde(default = "default_wire_version")]
+        v: u8,
+        crl_count: usize,
     },
     Rejected {
         #[serde(default = "default_wire_version")]
@@ -82,6 +147,12 @@ pub(crate) enum KalkanWorkerResponse {
         v: u8,
         library_loaded: bool,
         crl_loaded: bool,
+        #[serde(default)]
+        crl_count: usize,
+        #[serde(default)]
+        signing_ready: bool,
+        #[serde(default)]
+        tsa_configured: bool,
     },
 }
 
@@ -89,7 +160,23 @@ impl KalkanWorkerResponse {
     #[cfg(any(unix, test))]
     fn protocol_version(&self) -> u8 {
         match self {
-            Self::Ok { v, .. } | Self::Rejected { v, .. } | Self::Error { v, .. } | Self::Healthy { v, .. } => *v,
+            Self::Ok { v, .. }
+            | Self::Signed { v, .. }
+            | Self::CrlReloaded { v, .. }
+            | Self::Rejected { v, .. }
+            | Self::Error { v, .. }
+            | Self::Healthy { v, .. } => *v,
+        }
+    }
+
+    fn variant_name(&self) -> &'static str {
+        match self {
+            Self::Ok { .. } => "ok",
+            Self::Signed { .. } => "signed",
+            Self::CrlReloaded { .. } => "crl_reloaded",
+            Self::Rejected { .. } => "rejected",
+            Self::Error { .. } => "error",
+            Self::Healthy { .. } => "healthy",
         }
     }
 }
@@ -152,18 +239,123 @@ impl KalkanWorkerVerifier {
         Self { config, semaphore: Arc::new(Semaphore::new(permits)) }
     }
 
-    /// Queries the worker's lock-free health endpoint (`library_loaded`, `crl_loaded`).
+    /// Queries the worker's lock-free health endpoint (`library_loaded`, `crl_loaded`, `crl_count`,
+    /// `signing_ready`, `tsa_configured`).
     ///
     /// # Errors
     /// Returns [`AuthError::ProviderUnavailable`] if the worker is unreachable, times out, or reports an error.
     pub async fn health(&self) -> Result<KalkanWorkerHealth, AuthError> {
         match self.call_worker(&KalkanWorkerRequest::Health { v: KALKAN_IPC_PROTOCOL_VERSION }).await? {
-            KalkanWorkerResponse::Healthy { library_loaded, crl_loaded, .. } => {
-                Ok(KalkanWorkerHealth { library_loaded, crl_loaded })
-            }
+            KalkanWorkerResponse::Healthy {
+                library_loaded,
+                crl_loaded,
+                crl_count,
+                signing_ready,
+                tsa_configured,
+                ..
+            } => Ok(KalkanWorkerHealth { library_loaded, crl_loaded, crl_count, signing_ready, tsa_configured }),
             KalkanWorkerResponse::Error { message, .. } => Err(AuthError::provider_unavailable(message)),
-            other => Err(AuthError::provider_unavailable(format!("unexpected worker health response: {other:?}"))),
+            other => Err(AuthError::provider_unavailable(format!(
+                "unexpected worker health response variant: {}",
+                other.variant_name()
+            ))),
         }
+    }
+
+    /// Requests server-side CMS signing using the keystore pre-loaded by `unbatch-kalkan-worker`.
+    ///
+    /// Private keys and key passwords are never transmitted over IPC; the worker must be started
+    /// with `UNBATCH_KALKAN_SIGN_ENABLED=1` and worker-local key configuration.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::KzEdsRejected`] if `payload` is empty or exceeds [`MAX_KALKAN_SIGN_INPUT_BYTES`],
+    /// or [`AuthError::ProviderUnavailable`] if the worker is unreachable, signing is disabled,
+    /// or `KalkanCrypt` signing fails.
+    pub async fn sign_cms(
+        &self,
+        payload: &[u8],
+        detached: bool,
+        with_timestamp: bool,
+    ) -> Result<KalkanSignedOutput, AuthError> {
+        if payload.is_empty() {
+            return Err(AuthError::KzEdsRejected {
+                code: KzRejectCode::MalformedInput,
+                reason: "CMS signing payload cannot be empty".into(),
+            });
+        }
+        if payload.len() > MAX_KALKAN_SIGN_INPUT_BYTES {
+            return Err(AuthError::KzEdsRejected {
+                code: KzRejectCode::MalformedInput,
+                reason: format!("CMS signing payload exceeds {MAX_KALKAN_SIGN_INPUT_BYTES}-byte IPC signing limit"),
+            });
+        }
+        let req = KalkanWorkerRequest::SignCms {
+            v: KALKAN_IPC_PROTOCOL_VERSION,
+            payload_b64: BASE64_STD.encode(payload),
+            detached,
+            with_timestamp,
+        };
+        let resp = self.call_worker(&req).await?;
+        Self::unwrap_signed_response(resp, false)
+    }
+
+    /// Requests server-side `XMLDSig` signing using the keystore pre-loaded by `unbatch-kalkan-worker`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::KzEdsRejected`] if `xml` is empty, contains interior NUL bytes, or
+    /// exceeds [`MAX_KALKAN_SIGN_INPUT_BYTES`]; or [`AuthError::ProviderUnavailable`] if the worker is
+    /// unreachable, signing is disabled, or `KalkanCrypt` XML signing fails.
+    pub async fn sign_xml(
+        &self,
+        xml: &str,
+        sign_node_id: Option<&str>,
+        parent_sign_node: Option<&str>,
+        parent_namespace: Option<&str>,
+        with_timestamp: bool,
+    ) -> Result<KalkanSignedOutput, AuthError> {
+        if xml.is_empty() {
+            return Err(AuthError::KzEdsRejected {
+                code: KzRejectCode::MalformedInput,
+                reason: "XML signing payload cannot be empty".into(),
+            });
+        }
+        if xml.len() > MAX_KALKAN_SIGN_INPUT_BYTES {
+            return Err(AuthError::KzEdsRejected {
+                code: KzRejectCode::MalformedInput,
+                reason: format!("XML signing payload exceeds {MAX_KALKAN_SIGN_INPUT_BYTES}-byte IPC signing limit"),
+            });
+        }
+        if xml.contains('\0')
+            || sign_node_id.is_some_and(|s| s.contains('\0'))
+            || parent_sign_node.is_some_and(|s| s.contains('\0'))
+            || parent_namespace.is_some_and(|s| s.contains('\0'))
+        {
+            return Err(AuthError::KzEdsRejected {
+                code: KzRejectCode::MalformedInput,
+                reason: "XML signing input contains interior NUL byte".into(),
+            });
+        }
+        let req = KalkanWorkerRequest::SignXml {
+            v: KALKAN_IPC_PROTOCOL_VERSION,
+            xml: xml.to_owned(),
+            sign_node_id: sign_node_id.map(str::to_owned),
+            parent_sign_node: parent_sign_node.map(str::to_owned),
+            parent_namespace: parent_namespace.map(str::to_owned),
+            with_timestamp,
+        };
+        let resp = self.call_worker(&req).await?;
+        Self::unwrap_signed_response(resp, true)
+    }
+
+    /// Atomically reloads offline `.crl` files from the worker's configured `UNBATCH_KALKAN_CRL_DIR`.
+    /// Returns the number of indexed `.crl` files after reload.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::ProviderUnavailable`] if the worker is unreachable, times out, or
+    /// fails to scan the CRL directory.
+    pub async fn reload_crl(&self) -> Result<usize, AuthError> {
+        let resp = self.call_worker(&KalkanWorkerRequest::ReloadCrl { v: KALKAN_IPC_PROTOCOL_VERSION }).await?;
+        Self::unwrap_crl_reloaded_response(resp)
     }
 
     /// Encodes a request frame (`u32` big-endian length prefix + JSON payload), enforcing the 2 MiB cap.
@@ -278,9 +470,46 @@ impl KalkanWorkerVerifier {
             KalkanWorkerResponse::Ok { cert, .. } => Ok(cert),
             KalkanWorkerResponse::Rejected { code, reason, .. } => Err(AuthError::KzEdsRejected { code, reason }),
             KalkanWorkerResponse::Error { message, .. } => Err(AuthError::provider_unavailable(message)),
-            KalkanWorkerResponse::Healthy { .. } => {
-                Err(AuthError::provider_unavailable("unexpected Health response from worker"))
+            other @ (KalkanWorkerResponse::Healthy { .. }
+            | KalkanWorkerResponse::Signed { .. }
+            | KalkanWorkerResponse::CrlReloaded { .. }) => Err(AuthError::provider_unavailable(format!(
+                "unexpected worker verification response variant: {}",
+                other.variant_name()
+            ))),
+        }
+    }
+
+    fn unwrap_signed_response(resp: KalkanWorkerResponse, require_utf8: bool) -> Result<KalkanSignedOutput, AuthError> {
+        match resp {
+            KalkanWorkerResponse::Signed { signature_b64, tsa_time_unix, .. } => {
+                let signature = BASE64_STD.decode(signature_b64.as_bytes()).map_err(|e| {
+                    AuthError::provider_unavailable_with_source("kalkan worker returned invalid base64 signature", e)
+                })?;
+                if signature.is_empty() {
+                    return Err(AuthError::provider_unavailable("kalkan worker returned empty signature"));
+                }
+                if require_utf8 && std::str::from_utf8(&signature).is_err() {
+                    return Err(AuthError::provider_unavailable("kalkan worker returned non-UTF-8 signed XML"));
+                }
+                Ok(KalkanSignedOutput { signature, signature_b64, tsa_time_unix })
             }
+            KalkanWorkerResponse::Rejected { code, reason, .. } => Err(AuthError::KzEdsRejected { code, reason }),
+            KalkanWorkerResponse::Error { message, .. } => Err(AuthError::provider_unavailable(message)),
+            other => Err(AuthError::provider_unavailable(format!(
+                "unexpected worker signing response variant: {}",
+                other.variant_name()
+            ))),
+        }
+    }
+
+    fn unwrap_crl_reloaded_response(resp: KalkanWorkerResponse) -> Result<usize, AuthError> {
+        match resp {
+            KalkanWorkerResponse::CrlReloaded { crl_count, .. } => Ok(crl_count),
+            KalkanWorkerResponse::Error { message, .. } => Err(AuthError::provider_unavailable(message)),
+            other => Err(AuthError::provider_unavailable(format!(
+                "unexpected worker CRL reload response variant: {}",
+                other.variant_name()
+            ))),
         }
     }
 }
@@ -406,9 +635,158 @@ mod tests {
         assert_eq!(verify_cms_val["revocation_mode"], "ocsp_with_crl_fallback");
     }
 
+    #[test]
+    fn signing_tsa_crl_reload_and_extended_health_protocol_roundtrip() {
+        // SignCms request serialization
+        let sign_cms_req = KalkanWorkerRequest::SignCms {
+            v: KALKAN_IPC_PROTOCOL_VERSION,
+            payload_b64: BASE64_STD.encode(b"report-hash"),
+            detached: true,
+            with_timestamp: true,
+        };
+        let sign_cms_val = serde_json::to_value(&sign_cms_req).unwrap();
+        assert_eq!(sign_cms_val["op"], "sign_cms");
+        assert_eq!(sign_cms_val["v"], 1);
+        assert_eq!(sign_cms_val["detached"], true);
+        assert_eq!(sign_cms_val["with_timestamp"], true);
+        let decoded_cms_req: KalkanWorkerRequest = serde_json::from_value(sign_cms_val).unwrap();
+        assert_matches!(decoded_cms_req, KalkanWorkerRequest::SignCms { detached: true, with_timestamp: true, .. });
+
+        // SignXml request serialization
+        let sign_xml_req = KalkanWorkerRequest::SignXml {
+            v: KALKAN_IPC_PROTOCOL_VERSION,
+            xml: "<doc Id=\"n1\"/>".into(),
+            sign_node_id: Some("n1".into()),
+            parent_sign_node: Some("doc".into()),
+            parent_namespace: None,
+            with_timestamp: false,
+        };
+        let sign_xml_val = serde_json::to_value(&sign_xml_req).unwrap();
+        assert_eq!(sign_xml_val["op"], "sign_xml");
+        assert_eq!(sign_xml_val["sign_node_id"], "n1");
+        assert_eq!(sign_xml_val["parent_sign_node"], "doc");
+        let decoded_xml_req: KalkanWorkerRequest = serde_json::from_value(sign_xml_val).unwrap();
+        assert_matches!(decoded_xml_req, KalkanWorkerRequest::SignXml { with_timestamp: false, .. });
+
+        // ReloadCrl request serialization
+        let reload_req = KalkanWorkerRequest::ReloadCrl { v: KALKAN_IPC_PROTOCOL_VERSION };
+        let reload_val = serde_json::to_value(&reload_req).unwrap();
+        assert_eq!(reload_val["op"], "reload_crl");
+        assert_eq!(reload_val["v"], 1);
+
+        // Signed response decoding (CMS + XML + invalid base64 + non-UTF-8 XML rejection)
+        let signed_json = br#"{"status":"signed","v":1,"signature_b64":"PHNpZ25lZC8+","tsa_time_unix":1760000123}"#;
+        let signed_resp = KalkanWorkerVerifier::decode_response(signed_json).unwrap();
+        let out = KalkanWorkerVerifier::unwrap_signed_response(signed_resp, true).unwrap();
+        assert_eq!(out.as_utf8().unwrap(), "<signed/>");
+        assert_eq!(out.signature_b64, "PHNpZ25lZC8+");
+        assert_eq!(out.tsa_time_unix, Some(1_760_000_123));
+
+        let bad_b64 = br#"{"status":"signed","v":1,"signature_b64":"!!!not-base64!!!"}"#;
+        let bad_b64_resp = KalkanWorkerVerifier::decode_response(bad_b64).unwrap();
+        assert_matches!(
+            KalkanWorkerVerifier::unwrap_signed_response(bad_b64_resp, false),
+            Err(AuthError::ProviderUnavailable { .. })
+        );
+
+        let non_utf8_xml = br#"{"status":"signed","v":1,"signature_b64":"//8="}"#;
+        let non_utf8_resp = KalkanWorkerVerifier::decode_response(non_utf8_xml).unwrap();
+        assert_matches!(
+            KalkanWorkerVerifier::unwrap_signed_response(non_utf8_resp, true),
+            Err(AuthError::ProviderUnavailable { .. })
+        );
+
+        // CrlReloaded response decoding
+        let crl_json = br#"{"status":"crl_reloaded","v":1,"crl_count":4}"#;
+        let crl_resp = KalkanWorkerVerifier::decode_response(crl_json).unwrap();
+        assert_eq!(KalkanWorkerVerifier::unwrap_crl_reloaded_response(crl_resp).unwrap(), 4);
+
+        // Backwards-compatible legacy Healthy response without additive fields defaults to 0 / false
+        let legacy_health = br#"{"status":"healthy","v":1,"library_loaded":true,"crl_loaded":false}"#;
+        let legacy_resp = KalkanWorkerVerifier::decode_response(legacy_health).unwrap();
+        assert_matches!(
+            legacy_resp,
+            KalkanWorkerResponse::Healthy {
+                library_loaded: true,
+                crl_loaded: false,
+                crl_count: 0,
+                signing_ready: false,
+                tsa_configured: false,
+                ..
+            }
+        );
+
+        // Extended Healthy response with all additive fields
+        let ext_health = br#"{"status":"healthy","v":1,"library_loaded":true,"crl_loaded":true,"crl_count":3,"signing_ready":true,"tsa_configured":true}"#;
+        let ext_resp = KalkanWorkerVerifier::decode_response(ext_health).unwrap();
+        assert_matches!(
+            ext_resp,
+            KalkanWorkerResponse::Healthy {
+                library_loaded: true,
+                crl_loaded: true,
+                crl_count: 3,
+                signing_ready: true,
+                tsa_configured: true,
+                ..
+            }
+        );
+
+        // Oversized signing payloads fail closed before IPC
+        let oversized_sign = KalkanWorkerRequest::SignCms {
+            v: KALKAN_IPC_PROTOCOL_VERSION,
+            payload_b64: "A".repeat(MAX_KALKAN_IPC_FRAME_BYTES + 1),
+            detached: true,
+            with_timestamp: false,
+        };
+        assert_matches!(
+            KalkanWorkerVerifier::encode_frame(&oversized_sign),
+            Err(AuthError::KzEdsRejected { code: KzRejectCode::MalformedInput, .. })
+        );
+    }
+
+    #[tokio::test]
+    async fn sign_methods_enforce_input_bounds_before_transport() {
+        let verifier = KalkanWorkerVerifier::new(KalkanWorkerConfig::new("/nonexistent/kalkan.sock"));
+
+        assert_matches!(
+            verifier.sign_cms(&[], true, false).await,
+            Err(AuthError::KzEdsRejected { code: KzRejectCode::MalformedInput, .. })
+        );
+        // Reject inputs exceeding MAX_KALKAN_SIGN_INPUT_BYTES before Base64 expansion pushes frame past 2 MiB
+        assert_matches!(
+            verifier.sign_cms(&vec![0x42; MAX_KALKAN_SIGN_INPUT_BYTES + 1], true, false).await,
+            Err(AuthError::KzEdsRejected { code: KzRejectCode::MalformedInput, .. })
+        );
+        assert_matches!(
+            verifier.sign_xml("", None, None, None, false).await,
+            Err(AuthError::KzEdsRejected { code: KzRejectCode::MalformedInput, .. })
+        );
+        assert_matches!(
+            verifier.sign_xml("<doc>\0</doc>", None, None, None, false).await,
+            Err(AuthError::KzEdsRejected { code: KzRejectCode::MalformedInput, .. })
+        );
+        assert_matches!(
+            verifier.sign_xml("<doc/>", Some("bad\0id"), None, None, false).await,
+            Err(AuthError::KzEdsRejected { code: KzRejectCode::MalformedInput, .. })
+        );
+        assert_matches!(
+            verifier.sign_xml(&"X".repeat(MAX_KALKAN_SIGN_INPUT_BYTES + 1), None, None, None, false).await,
+            Err(AuthError::KzEdsRejected { code: KzRejectCode::MalformedInput, .. })
+        );
+
+        // Verify unexpected-variant errors stay compact (variant name only, never dumping large base64 payloads).
+        let huge_signed = KalkanWorkerResponse::Signed {
+            v: KALKAN_IPC_PROTOCOL_VERSION,
+            signature_b64: "A".repeat(128 * 1024),
+            tsa_time_unix: None,
+        };
+        let err = KalkanWorkerVerifier::unwrap_verify_response(huge_signed).unwrap_err();
+        assert!(err.to_string().len() < 256, "unexpected variant error must not dump payload: {err}");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
-    async fn unix_domain_socket_roundtrip_health_and_revocation_mode_forwarding() {
+    async fn unix_domain_socket_roundtrip_health_signing_reload_and_verify() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
@@ -426,7 +804,7 @@ mod tests {
         let listener = UnixListener::bind(&sock_path).unwrap();
 
         let server = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..5 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut len_buf = [0u8; 4];
                 stream.read_exact(&mut len_buf).await.unwrap();
@@ -450,7 +828,45 @@ mod tests {
                             v: KALKAN_IPC_PROTOCOL_VERSION,
                             library_loaded: true,
                             crl_loaded: true,
+                            crl_count: 2,
+                            signing_ready: true,
+                            tsa_configured: true,
                         }
+                    }
+                    KalkanWorkerRequest::SignCms { v, payload_b64, detached, with_timestamp } => {
+                        assert_eq!(v, KALKAN_IPC_PROTOCOL_VERSION);
+                        assert_eq!(BASE64_STD.decode(payload_b64.as_bytes()).unwrap(), b"hello-pdf");
+                        assert!(detached);
+                        assert!(with_timestamp);
+                        KalkanWorkerResponse::Signed {
+                            v: KALKAN_IPC_PROTOCOL_VERSION,
+                            signature_b64: BASE64_STD.encode(b"MOCK-DER-CMS"),
+                            tsa_time_unix: Some(1_760_000_555),
+                        }
+                    }
+                    KalkanWorkerRequest::SignXml {
+                        v,
+                        xml,
+                        sign_node_id,
+                        parent_sign_node,
+                        parent_namespace,
+                        with_timestamp,
+                    } => {
+                        assert_eq!(v, KALKAN_IPC_PROTOCOL_VERSION);
+                        assert_eq!(xml, "<doc Id=\"r1\"/>");
+                        assert_eq!(sign_node_id.as_deref(), Some("r1"));
+                        assert_eq!(parent_sign_node.as_deref(), Some("doc"));
+                        assert_eq!(parent_namespace, None);
+                        assert!(!with_timestamp);
+                        KalkanWorkerResponse::Signed {
+                            v: KALKAN_IPC_PROTOCOL_VERSION,
+                            signature_b64: BASE64_STD.encode(b"<doc Id=\"r1\"><ds:Signature/></doc>"),
+                            tsa_time_unix: None,
+                        }
+                    }
+                    KalkanWorkerRequest::ReloadCrl { v } => {
+                        assert_eq!(v, KALKAN_IPC_PROTOCOL_VERSION);
+                        KalkanWorkerResponse::CrlReloaded { v: KALKAN_IPC_PROTOCOL_VERSION, crl_count: 3 }
                     }
                     KalkanWorkerRequest::VerifyXml { .. } => {
                         KalkanWorkerResponse::Error { v: KALKAN_IPC_PROTOCOL_VERSION, message: "unexpected".into() }
@@ -466,7 +882,27 @@ mod tests {
 
         let verifier = KalkanWorkerVerifier::new(KalkanWorkerConfig::new(&sock_path));
         let health = verifier.health().await.unwrap();
-        assert_eq!(health, KalkanWorkerHealth { library_loaded: true, crl_loaded: true });
+        assert_eq!(
+            health,
+            KalkanWorkerHealth {
+                library_loaded: true,
+                crl_loaded: true,
+                crl_count: 2,
+                signing_ready: true,
+                tsa_configured: true,
+            }
+        );
+
+        let cms_out = verifier.sign_cms(b"hello-pdf", true, true).await.unwrap();
+        assert_eq!(cms_out.signature, b"MOCK-DER-CMS");
+        assert_eq!(cms_out.tsa_time_unix, Some(1_760_000_555));
+
+        let xml_out = verifier.sign_xml("<doc Id=\"r1\"/>", Some("r1"), Some("doc"), None, false).await.unwrap();
+        assert_eq!(xml_out.as_utf8().unwrap(), "<doc Id=\"r1\"><ds:Signature/></doc>");
+        assert_eq!(xml_out.tsa_time_unix, None);
+
+        let crl_count = verifier.reload_crl().await.unwrap();
+        assert_eq!(crl_count, 3);
 
         let err = verifier
             .verify_cms(

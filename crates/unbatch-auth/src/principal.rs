@@ -200,6 +200,8 @@ pub enum AuthMethod {
     Local,
     Oidc,
     Ldap,
+    Saml,
+    WebAuthn,
     KzEds,
     ApiToken,
 }
@@ -211,6 +213,8 @@ impl AuthMethod {
             Self::Local => "local",
             Self::Oidc => "oidc",
             Self::Ldap => "ldap",
+            Self::Saml => "saml",
+            Self::WebAuthn => "webauthn",
             Self::KzEds => "kz_eds",
             Self::ApiToken => "api_token",
         }
@@ -231,6 +235,7 @@ pub enum Amr {
     Otp,
     RecoveryCode,
     Sso,
+    WebAuthn,
     KzEdsNcalayer,
     KzEdsEgovQr,
 }
@@ -243,6 +248,7 @@ impl Amr {
             Self::Otp => "otp",
             Self::RecoveryCode => "recovery_code",
             Self::Sso => "sso",
+            Self::WebAuthn => "webauthn",
             Self::KzEdsNcalayer => "kz_eds_ncalayer",
             Self::KzEdsEgovQr => "kz_eds_egov_qr",
         }

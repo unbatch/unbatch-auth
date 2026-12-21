@@ -47,7 +47,7 @@ jobs:
       - run: cargo clippy --locked -p unbatch-auth --no-default-features --features "totp,axum" --lib -- -D warnings
       - name: Clippy single-feature --lib permutations
         run: |
-          for feat in local oidc ldap kz kz-parse cef postgres axum api-tokens; do
+          for feat in local oidc ldap saml scim webauthn kz kz-parse cef postgres redb redis axum api-tokens; do
             echo "==> clippy --no-default-features --features $feat --lib"
             cargo clippy --locked -p unbatch-auth --no-default-features --features "$feat" --lib -- -D warnings
           done
@@ -164,6 +164,15 @@ jobs:
       - env:
           TEST_DATABASE_URL: postgres://testuser:testpass@127.0.0.1:5432/testdb
         run: cargo test --locked -p unbatch-auth --test postgres_store --all-features -- --ignored --nocapture
+
+  test-ts-client:
+    name: Test @unbatch/kz-eds TypeScript Client
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - working-directory: clients/kz-eds-ts
+        run: bun test
 
   miri:
     name: Miri (Kalkan Worker FFI Harness)

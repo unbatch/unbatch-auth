@@ -13,7 +13,13 @@ pub mod ldap;
 #[cfg(feature = "kz")]
 pub mod kz;
 
-#[cfg(any(feature = "oidc", feature = "ldap"))]
+#[cfg(feature = "saml")]
+pub mod saml;
+
+#[cfg(feature = "webauthn")]
+pub mod webauthn;
+
+#[cfg(any(feature = "oidc", feature = "ldap", feature = "saml"))]
 use std::collections::BTreeSet;
 #[cfg(any(feature = "oidc", feature = "ldap"))]
 use std::sync::Arc;
@@ -21,7 +27,7 @@ use std::sync::Arc;
 #[cfg(any(feature = "oidc", feature = "ldap"))]
 use async_trait::async_trait;
 
-#[cfg(any(feature = "oidc", feature = "ldap"))]
+#[cfg(any(feature = "oidc", feature = "ldap", feature = "saml"))]
 use crate::error::AuthError;
 
 /// Normalizes and validates an external identity provider slug (`1..=64` ASCII lowercase
@@ -33,7 +39,7 @@ use crate::error::AuthError;
 /// # Errors
 /// Returns [`AuthError::Config`] if the slug is empty, too long, reserved, or contains
 /// disallowed characters.
-#[cfg(any(feature = "oidc", feature = "ldap"))]
+#[cfg(any(feature = "oidc", feature = "ldap", feature = "saml"))]
 pub fn normalize_provider_slug(raw: &str) -> Result<String, AuthError> {
     let slug = raw.trim().to_ascii_lowercase();
     if slug.is_empty() || slug.len() > 64 {
@@ -54,7 +60,7 @@ pub fn normalize_provider_slug(raw: &str) -> Result<String, AuthError> {
 
 /// Evaluates `(group_name, role)` mapping rules case-insensitively against a user's `groups`,
 /// returning the highest-ordered matching role (`Ord::max`) or `default_role` when no rule matches.
-#[cfg(any(feature = "oidc", feature = "ldap"))]
+#[cfg(any(feature = "oidc", feature = "ldap", feature = "saml"))]
 #[must_use]
 pub fn resolve_highest_mapped_role<R: Ord + Copy>(
     groups: &BTreeSet<String>,

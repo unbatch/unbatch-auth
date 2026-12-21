@@ -164,9 +164,11 @@ export interface BuildNcaLayerSignRequestOptions {
   allowedStorages?: readonly string[];
   /** Extended Key Usage OIDs filter (defaults to `id-kp-clientAuth` `['1.3.6.1.5.5.7.3.2']`). */
   extKeyUsageOids?: readonly string[];
+  /** Whether to embed the signed payload inside the CMS (`true` for login, `false` for detached document signing). Defaults to `true`. */
+  encapsulate?: boolean;
 }
 
-/** Build the standard NCALayer `kz.gov.pki.knca.basics` CMS sign payload for clientAuth login. */
+/** Build the standard NCALayer `kz.gov.pki.knca.basics` CMS sign payload. */
 export function buildNcaLayerSignRequest(
   payloadB64: string,
   optsOrLocale: KzEdsLocale | BuildNcaLayerSignRequestOptions = 'ru',
@@ -176,6 +178,7 @@ export function buildNcaLayerSignRequest(
   const locale = opts.locale ?? 'ru';
   const allowedStorages = opts.allowedStorages ? [...opts.allowedStorages] : [...DEFAULT_ALLOWED_STORAGES];
   const extKeyUsageOids = opts.extKeyUsageOids ? [...opts.extKeyUsageOids] : [CLIENT_AUTH_EKU_OID];
+  const encapsulate = opts.encapsulate ?? true;
 
   return {
     module: 'kz.gov.pki.knca.basics',
@@ -186,7 +189,7 @@ export function buildNcaLayerSignRequest(
       data: payloadB64,
       signingParams: {
         decode: true,
-        encapsulate: true,
+        encapsulate,
         digested: false,
         tsaProfile: null,
       },
@@ -209,6 +212,7 @@ export interface SignNcaLayerOptions {
   locale?: KzEdsLocale;
   allowedStorages?: readonly string[];
   extKeyUsageOids?: readonly string[];
+  encapsulate?: boolean;
   wsUrl?: string;
   signal?: AbortSignal;
   connectTimeoutMs?: number;
@@ -216,12 +220,13 @@ export interface SignNcaLayerOptions {
   WebSocketImpl?: typeof WebSocket;
 }
 
-/** Connect to local NCALayer / OpenNCALayer desktop over WebSocket and sign the Base64 login challenge. */
+/** Connect to local NCALayer / OpenNCALayer desktop over WebSocket and sign a Base64 payload. */
 export function signWithNcaLayer(payloadB64: string, opts: SignNcaLayerOptions = {}): Promise<string> {
   const {
     locale = 'ru',
     allowedStorages,
     extKeyUsageOids,
+    encapsulate = true,
     wsUrl = NCALAYER_WS_URL,
     signal,
     connectTimeoutMs = NCALAYER_CONNECT_TIMEOUT_MS,
@@ -291,6 +296,7 @@ export function signWithNcaLayer(payloadB64: string, opts: SignNcaLayerOptions =
               locale,
               allowedStorages,
               extKeyUsageOids,
+              encapsulate,
             }),
           ),
         );
@@ -453,6 +459,7 @@ export async function loginWithNcaLayer<TAuth = KzPrincipal>(
     locale: opts.locale,
     allowedStorages: opts.allowedStorages,
     extKeyUsageOids: opts.extKeyUsageOids,
+    encapsulate: opts.encapsulate,
     wsUrl: opts.wsUrl,
     signal: opts.signal,
     connectTimeoutMs: opts.connectTimeoutMs,

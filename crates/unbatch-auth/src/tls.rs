@@ -29,7 +29,7 @@ pub fn tls_pqc_enabled_from_env(env_var: &str) -> bool {
 }
 
 /// Returns `true` if `group` is a post-quantum or hybrid post-quantum TLS key-exchange group.
-#[cfg(any(feature = "ldap", feature = "cef", feature = "postgres", feature = "tls-aws-lc-rs"))]
+#[cfg(any(feature = "ldap", feature = "cef", feature = "postgres", feature = "redis", feature = "tls-aws-lc-rs"))]
 #[must_use]
 pub fn is_pq_kx_group(group: rustls::NamedGroup) -> bool {
     matches!(
@@ -49,7 +49,7 @@ pub fn is_pq_kx_group(group: rustls::NamedGroup) -> bool {
 ///   When `pqc` is `false`, post-quantum key-exchange groups are stripped while classical
 ///   ECDHE groups (`X25519`, `secp256r1`, `secp384r1`) remain available.
 /// - Without `tls-aws-lc-rs`: uses `ring` (zero-CMake default, classical ECDHE only).
-#[cfg(any(feature = "ldap", feature = "cef", feature = "postgres", feature = "tls-aws-lc-rs"))]
+#[cfg(any(feature = "ldap", feature = "cef", feature = "postgres", feature = "redis", feature = "tls-aws-lc-rs"))]
 #[must_use]
 pub fn build_rustls_provider(pqc: bool) -> rustls::crypto::CryptoProvider {
     #[cfg(feature = "tls-aws-lc-rs")]
@@ -75,7 +75,7 @@ pub fn build_rustls_provider(pqc: bool) -> rustls::crypto::CryptoProvider {
 ///
 /// Returns `true` if this call installed the default provider, or `false` if a process-global
 /// provider was already installed. Safe to call multiple times across threads.
-#[cfg(any(feature = "ldap", feature = "cef", feature = "postgres", feature = "tls-aws-lc-rs"))]
+#[cfg(any(feature = "ldap", feature = "cef", feature = "postgres", feature = "redis", feature = "tls-aws-lc-rs"))]
 #[expect(
     clippy::must_use_candidate,
     reason = "installs process-global CryptoProvider as a side effect; callers may ignore the return value"
@@ -89,7 +89,7 @@ pub fn install_default_rustls_provider(pqc: bool) -> bool {
 
 /// Reads the post-quantum TLS toggle from `env_var` via [`tls_pqc_enabled_from_env`] and
 /// installs the resulting process-global [`rustls::crypto::CryptoProvider`] if none is set yet.
-#[cfg(any(feature = "ldap", feature = "cef", feature = "postgres", feature = "tls-aws-lc-rs"))]
+#[cfg(any(feature = "ldap", feature = "cef", feature = "postgres", feature = "redis", feature = "tls-aws-lc-rs"))]
 #[expect(
     clippy::must_use_candidate,
     reason = "installs process-global CryptoProvider as a side effect; callers may ignore the return value"
@@ -231,7 +231,7 @@ mod tests {
         assert!(tls_pqc_enabled_from_env("UNBATCH_AUTH_TEST_UNSET_TLS_PQC_VAR_9F3A"));
     }
 
-    #[cfg(any(feature = "ldap", feature = "cef", feature = "postgres", feature = "tls-aws-lc-rs"))]
+    #[cfg(any(feature = "ldap", feature = "cef", feature = "postgres", feature = "redis", feature = "tls-aws-lc-rs"))]
     #[test]
     fn build_rustls_provider_honors_pqc_toggle() {
         let pq_provider = build_rustls_provider(true);
@@ -253,7 +253,7 @@ mod tests {
         assert!(classical_names.contains(&rustls::NamedGroup::secp384r1));
     }
 
-    #[cfg(any(feature = "ldap", feature = "cef", feature = "postgres", feature = "tls-aws-lc-rs"))]
+    #[cfg(any(feature = "ldap", feature = "cef", feature = "postgres", feature = "redis", feature = "tls-aws-lc-rs"))]
     #[test]
     fn install_default_rustls_provider_is_idempotent() {
         let _ = install_default_rustls_provider(true);

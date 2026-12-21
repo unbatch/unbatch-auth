@@ -557,6 +557,25 @@ where
     Ok(next.run(request).await)
 }
 
+fn validate_cookie_parts(name: &str, path: &str, domain: Option<&str>) -> Result<(), AuthError> {
+    let invalid_token = |s: &str| {
+        s.is_empty() || s.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b';' | b',' | b'=' | b'"' | b'\\'))
+    };
+    let invalid_attr = |s: &str| s.is_empty() || s.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';');
+    if invalid_token(name) {
+        return Err(AuthError::config("invalid cookie name"));
+    }
+    if invalid_attr(path) {
+        return Err(AuthError::config("invalid cookie path"));
+    }
+    if let Some(d) = domain
+        && invalid_attr(d)
+    {
+        return Err(AuthError::config("invalid cookie domain"));
+    }
+    Ok(())
+}
+
 /// Builds a JS-readable double-submit CSRF cookie header (`HttpOnly = false`) matching
 /// [`AuthHttpConfig::csrf_cookie_name`] and the session cookie's security attributes.
 ///
@@ -568,6 +587,7 @@ pub fn build_csrf_cookie_header(
     csrf_token: &str,
 ) -> Result<HeaderValue, AuthError> {
     let cfg = &service.config().session;
+    validate_cookie_parts(&http_cfg.csrf_cookie_name, &cfg.cookie_path, cfg.cookie_domain.as_deref())?;
     let max_age = cfg.absolute_timeout_secs.max(0);
     let mut builder = Cookie::build((http_cfg.csrf_cookie_name.clone(), csrf_token.to_owned()))
         .http_only(false)
@@ -592,6 +612,7 @@ pub fn build_clear_csrf_cookie_header(
     http_cfg: &AuthHttpConfig,
 ) -> Result<HeaderValue, AuthError> {
     let cfg = &service.config().session;
+    validate_cookie_parts(&http_cfg.csrf_cookie_name, &cfg.cookie_path, cfg.cookie_domain.as_deref())?;
     let mut builder = Cookie::build((http_cfg.csrf_cookie_name.clone(), String::new()))
         .http_only(false)
         .secure(cfg.cookie_secure)
@@ -856,6 +877,7 @@ fn cookie_same_site(mode: CookieSameSite) -> SameSite {
 /// Returns [`AuthError::Config`] if the formatted `Set-Cookie` header value is invalid.
 pub fn build_session_cookie_header(service: &AuthService, token: &str) -> Result<HeaderValue, AuthError> {
     let cfg = &service.config().session;
+    validate_cookie_parts(&cfg.cookie_name, &cfg.cookie_path, cfg.cookie_domain.as_deref())?;
     let max_age = cfg.absolute_timeout_secs.max(0);
     let mut builder = Cookie::build((cfg.cookie_name.clone(), token.to_owned()))
         .http_only(true)
@@ -876,6 +898,7 @@ pub fn build_session_cookie_header(service: &AuthService, token: &str) -> Result
 /// Returns [`AuthError::Config`] if the formatted `Set-Cookie` header value is invalid.
 pub fn build_clear_session_cookie_header(service: &AuthService) -> Result<HeaderValue, AuthError> {
     let cfg = &service.config().session;
+    validate_cookie_parts(&cfg.cookie_name, &cfg.cookie_path, cfg.cookie_domain.as_deref())?;
     let mut builder = Cookie::build((cfg.cookie_name.clone(), String::new()))
         .http_only(true)
         .secure(cfg.cookie_secure)

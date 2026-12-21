@@ -33,6 +33,11 @@ pub enum AuditEventType {
     AuthTokenRevoked,
     AuthKzEdsOk,
     AuthKzEdsFail,
+    AuthWebAuthnRegistered,
+    AuthWebAuthnRemoved,
+    AuthWebAuthnCloneSuspected,
+    AuthScimProvisioned,
+    AuthScimDeprovisioned,
     AuthLockout,
     AuthSessionRevoked,
     AuthAccessDenied,
@@ -54,6 +59,11 @@ impl AuditEventType {
             Self::AuthTokenRevoked => "AUTH_TOKEN_REVOKED",
             Self::AuthKzEdsOk => "AUTH_KZ_EDS_OK",
             Self::AuthKzEdsFail => "AUTH_KZ_EDS_FAIL",
+            Self::AuthWebAuthnRegistered => "AUTH_WEBAUTHN_REGISTERED",
+            Self::AuthWebAuthnRemoved => "AUTH_WEBAUTHN_REMOVED",
+            Self::AuthWebAuthnCloneSuspected => "AUTH_WEBAUTHN_CLONE_SUSPECTED",
+            Self::AuthScimProvisioned => "AUTH_SCIM_PROVISIONED",
+            Self::AuthScimDeprovisioned => "AUTH_SCIM_DEPROVISIONED",
             Self::AuthLockout => "AUTH_LOCKOUT",
             Self::AuthSessionRevoked => "AUTH_SESSION_REVOKED",
             Self::AuthAccessDenied => "AUTH_ACCESS_DENIED",
@@ -75,6 +85,11 @@ impl AuditEventType {
             Self::AuthTokenRevoked => "API Token Revoked",
             Self::AuthKzEdsOk => "KZ EDS Authentication Succeeded",
             Self::AuthKzEdsFail => "KZ EDS Authentication Failed",
+            Self::AuthWebAuthnRegistered => "WebAuthn Credential Registered",
+            Self::AuthWebAuthnRemoved => "WebAuthn Credential Removed",
+            Self::AuthWebAuthnCloneSuspected => "WebAuthn Cloned Authenticator Suspected",
+            Self::AuthScimProvisioned => "SCIM Directory Provisioning Updated",
+            Self::AuthScimDeprovisioned => "SCIM User Deprovisioned",
             Self::AuthLockout => "Account Lockout Triggered",
             Self::AuthSessionRevoked => "Session Revoked",
             Self::AuthAccessDenied => "Access Denied",
@@ -84,14 +99,22 @@ impl AuditEventType {
     #[must_use]
     pub fn default_severity(self) -> u8 {
         match self {
-            Self::AuthLoginOk | Self::AuthLogout | Self::AuthMfaOk | Self::AuthMfaEnabled | Self::AuthKzEdsOk => 3,
+            Self::AuthLoginOk
+            | Self::AuthLogout
+            | Self::AuthMfaOk
+            | Self::AuthMfaEnabled
+            | Self::AuthKzEdsOk
+            | Self::AuthWebAuthnRegistered
+            | Self::AuthScimProvisioned => 3,
             Self::AuthSessionRevoked
             | Self::AuthPasswordChanged
             | Self::AuthMfaDisabled
             | Self::AuthTokenCreated
-            | Self::AuthTokenRevoked => 4,
+            | Self::AuthTokenRevoked
+            | Self::AuthWebAuthnRemoved
+            | Self::AuthScimDeprovisioned => 4,
             Self::AuthLoginFail | Self::AuthMfaFail | Self::AuthKzEdsFail | Self::AuthAccessDenied => 6,
-            Self::AuthLockout => 8,
+            Self::AuthLockout | Self::AuthWebAuthnCloneSuspected => 8,
         }
     }
 }
@@ -251,6 +274,7 @@ fn is_safe_audit_metadata_key(lower: &str) -> bool {
             | "token_prefix"
             | "token_id"
             | "token_name"
+            | "tokens_revoked"
     )
 }
 

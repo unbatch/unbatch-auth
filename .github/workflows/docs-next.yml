@@ -1,0 +1,38 @@
+name: Docs next
+
+# Docs edits on main trigger a redeploy of unbatch.dev, which renders in-repo
+# docs/ at https://docs.unbatch.dev/unbatch-auth/next/. Without SITE_DISPATCH_TOKEN
+# the site still picks up changes on its daily build. Run manually to force a
+# rebuild.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "docs/**"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Notify unbatch/site to rebuild docs
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::SITE_DISPATCH_TOKEN is not set; unbatch.dev picks up docs changes on its daily build"
+            exit 0
+          fi
+          curl -fsS --max-time 30 -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/repos/unbatch/site/dispatches \
+            -d '{"event_type":"docs-updated","client_payload":{"product":"unbatch-auth","ref":"main"}}'

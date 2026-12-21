@@ -8,8 +8,10 @@ use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng as _;
+use rand::TryRng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -103,8 +105,9 @@ impl MasterKey {
     #[must_use]
     pub fn generate() -> Self {
         let mut bytes = [0u8; 32];
+        let mut rng = UnwrapErr(SysRng);
         loop {
-            OsRng.fill_bytes(&mut bytes);
+            rng.fill_bytes(&mut bytes);
             if !bytes.iter().all(|&b| b == 0) {
                 return Self(bytes);
             }
@@ -147,7 +150,9 @@ impl MasterKey {
         let cipher = XChaCha20Poly1305::new((&*subkey).into());
 
         let mut nonce_bytes = [0u8; 24];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        SysRng
+            .try_fill_bytes(&mut nonce_bytes)
+            .map_err(|e| AuthError::storage_with_source("CSPRNG nonce generation failed", e))?;
         let nonce = XNonce::from(nonce_bytes);
 
         let ciphertext = cipher
@@ -203,7 +208,7 @@ impl fmt::Debug for MasterKey {
 #[must_use]
 pub fn generate_opaque_token() -> SecretString {
     let mut buf = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(&mut *buf);
+    UnwrapErr(SysRng).fill_bytes(&mut *buf);
     SecretString::new(URL_SAFE_NO_PAD.encode(*buf))
 }
 
@@ -211,7 +216,7 @@ pub fn generate_opaque_token() -> SecretString {
 #[must_use]
 pub fn generate_random_hex(n: usize) -> String {
     let mut buf = Zeroizing::new(vec![0u8; n]);
-    OsRng.fill_bytes(&mut buf);
+    UnwrapErr(SysRng).fill_bytes(&mut buf);
     hex::encode(&*buf)
 }
 

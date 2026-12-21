@@ -1015,6 +1015,40 @@ impl UserStore for PgAuthStore {
         tx.commit().await.map_err(map_pg_err)?;
         Ok(true)
     }
+
+    async fn list_users(&self, offset: usize, limit: usize) -> Result<(Vec<UserRecord>, usize), AuthError> {
+        let client = self.client().await?;
+        let total_row = client.query_one("SELECT COUNT(*) FROM auth_users", &[]).await.map_err(map_pg_err)?;
+        let total_i64: i64 = total_row.try_get(0).map_err(map_pg_err)?;
+        let total = usize::try_from(total_i64.max(0)).unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Ok((Vec::new(), total));
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+        let rows = client
+            .query(
+                concat!(
+                    "SELECT ",
+                    user_select_cols!(),
+                    " FROM auth_users ORDER BY created_at ASC, id ASC LIMIT $1 OFFSET $2"
+                ),
+                &[&limit_i64, &offset_i64],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(row_to_user(row)?);
+        }
+        Ok((out, total))
+    }
+
+    async fn delete_user(&self, user_id: &str) -> Result<bool, AuthError> {
+        let client = self.client().await?;
+        let deleted = client.execute("DELETE FROM auth_users WHERE id = $1", &[&user_id]).await.map_err(map_pg_err)?;
+        Ok(deleted > 0)
+    }
 }
 
 #[async_trait]

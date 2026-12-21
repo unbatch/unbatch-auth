@@ -14,14 +14,20 @@ mod protocol;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle as OsJoinHandle;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::kalkan_ffi::{KalkanEngine, KalkanError, KalkanRuntimeConfig};
-use crate::protocol::{WorkerRequest, WorkerResponse};
+use crate::kalkan_ffi::{
+    KC_IN_DER, KC_SIGN_CMS, KalkanEngine, KalkanError, KalkanRuntimeConfig, KalkanSigningConfig, MAX_SIGN_INPUT_BYTES,
+};
+#[cfg(any(unix, test))]
+use crate::protocol::FrameError;
+use crate::protocol::{MAX_IPC_FRAME_BYTES, WorkerRequest, WorkerResponse};
 
 #[cfg(unix)]
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
@@ -42,6 +48,9 @@ struct EngineHandle {
     tx: mpsc::Sender<WorkerJob>,
     library_loaded: Arc<AtomicBool>,
     crl_loaded: Arc<AtomicBool>,
+    crl_count: Arc<AtomicUsize>,
+    signing_ready: Arc<AtomicBool>,
+    tsa_configured: Arc<AtomicBool>,
 }
 
 impl EngineHandle {
@@ -49,28 +58,58 @@ impl EngineHandle {
     /// Returns both the cloneable [`EngineHandle`] and the OS thread [`OsJoinHandle`] so shutdown
     /// can drop the handle, close the channel, and join the FFI thread cleanly.
     ///
+    /// When `cfg.signing.enabled` is `true`, startup fails closed (`Err`) if the library or
+    /// PKCS#12 signing keystore fails to initialize.
+    ///
     /// If the FFI thread panics unexpectedly, the worker exits with code 1 so systemd/supervisor
     /// restarts it cleanly instead of continuing with poisoned C library state.
     fn spawn(cfg: KalkanRuntimeConfig) -> std::io::Result<(Self, OsJoinHandle<()>)> {
         let (tx, mut rx) = mpsc::channel::<WorkerJob>(MAX_QUEUED_JOBS);
         let library_loaded = Arc::new(AtomicBool::new(false));
         let crl_loaded = Arc::new(AtomicBool::new(false));
+        let crl_count = Arc::new(AtomicUsize::new(0));
+        let signing_ready = Arc::new(AtomicBool::new(false));
+        let tsa_configured = Arc::new(AtomicBool::new(false));
         let lib_flag = Arc::clone(&library_loaded);
         let crl_flag = Arc::clone(&crl_loaded);
+        let crl_cnt = Arc::clone(&crl_count);
+        let sign_flag = Arc::clone(&signing_ready);
+        let tsa_flag = Arc::clone(&tsa_configured);
+        let require_signing = cfg.signing.enabled;
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         let thread_handle = std::thread::Builder::new().name("kalkan-ffi".to_owned()).spawn(move || {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 let mut engine = match KalkanEngine::load(cfg.clone()) {
                     Ok(eng) => {
-                        tracing::info!(lib = %cfg.library_path.display(), "KalkanCrypt library initialized on dedicated OS thread");
+                        tracing::info!(
+                            lib = %cfg.library_path.display(),
+                            crl_count = eng.crl_count(),
+                            signing_ready = eng.signing_ready(),
+                            tsa_configured = eng.tsa_configured(),
+                            "KalkanCrypt library initialized on dedicated OS thread"
+                        );
                         lib_flag.store(true, Ordering::Release);
                         crl_flag.store(eng.crl_loaded(), Ordering::Release);
+                        crl_cnt.store(eng.crl_count(), Ordering::Release);
+                        sign_flag.store(eng.signing_ready(), Ordering::Release);
+                        tsa_flag.store(eng.tsa_configured(), Ordering::Release);
+                        let _ = init_tx.send(Ok(()));
                         Some(eng)
                     }
                     Err(e) => {
-                        tracing::error!(error = %e, "failed to load KalkanCrypt library; worker will answer Health=false and return errors");
                         lib_flag.store(false, Ordering::Release);
                         crl_flag.store(false, Ordering::Release);
+                        crl_cnt.store(0, Ordering::Release);
+                        sign_flag.store(false, Ordering::Release);
+                        tsa_flag.store(false, Ordering::Release);
+                        if require_signing {
+                            tracing::error!(error = %e, "UNBATCH_KALKAN_SIGN_ENABLED=1 failed to initialize signing keystore; failing closed");
+                            let _ = init_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                        tracing::error!(error = %e, "failed to load KalkanCrypt library; worker will answer Health=false and return errors");
+                        let _ = init_tx.send(Ok(()));
                         None
                     }
                 };
@@ -83,6 +122,9 @@ impl EngineHandle {
                     let resp = dispatch_on_engine_thread(&mut engine, job.req);
                     if let Some(eng) = engine.as_ref() {
                         crl_flag.store(eng.crl_loaded(), Ordering::Release);
+                        crl_cnt.store(eng.crl_count(), Ordering::Release);
+                        sign_flag.store(eng.signing_ready(), Ordering::Release);
+                        tsa_flag.store(eng.tsa_configured(), Ordering::Release);
                     }
                     let _ = job.reply.send(resp);
                 }
@@ -93,7 +135,23 @@ impl EngineHandle {
             }
         })?;
 
-        Ok((Self { tx, library_loaded, crl_loaded }, thread_handle))
+        if require_signing {
+            match init_rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    drop(tx);
+                    let _ = thread_handle.join();
+                    return Err(std::io::Error::other(err));
+                }
+                Err(_) => {
+                    drop(tx);
+                    let _ = thread_handle.join();
+                    return Err(std::io::Error::other("kalkan-ffi thread exited during signing initialization"));
+                }
+            }
+        }
+
+        Ok((Self { tx, library_loaded, crl_loaded, crl_count, signing_ready, tsa_configured }, thread_handle))
     }
 
     #[cfg_attr(all(not(unix), not(test)), expect(dead_code, reason = "Unix-only UDS worker runtime"))]
@@ -103,6 +161,9 @@ impl EngineHandle {
             return WorkerResponse::healthy(
                 self.library_loaded.load(Ordering::Acquire),
                 self.crl_loaded.load(Ordering::Acquire),
+                self.crl_count.load(Ordering::Acquire),
+                self.signing_ready.load(Ordering::Acquire),
+                self.tsa_configured.load(Ordering::Acquire),
             );
         }
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -112,8 +173,105 @@ impl EngineHandle {
         match tokio::time::timeout(DISPATCH_TIMEOUT, reply_rx).await {
             Ok(Ok(resp)) => resp,
             Ok(Err(_)) => WorkerResponse::error("kalkan-ffi worker thread stopped"),
-            Err(_) => WorkerResponse::error("kalkan worker verification timed out"),
+            Err(_) => WorkerResponse::error("kalkan worker request timed out"),
         }
+    }
+}
+
+fn ensure_signed_response_fits_frame(resp: WorkerResponse) -> WorkerResponse {
+    match serde_json::to_vec(&resp) {
+        Ok(encoded) if encoded.len() <= MAX_IPC_FRAME_BYTES => resp,
+        Ok(encoded) => {
+            tracing::warn!(
+                bytes = encoded.len(),
+                limit = MAX_IPC_FRAME_BYTES,
+                "signed response exceeds IPC frame limit"
+            );
+            WorkerResponse::error("signed output exceeds 2 MiB IPC frame limit")
+        }
+        Err(e) => WorkerResponse::error(format!("failed to serialize signed response: {e}")),
+    }
+}
+
+fn dispatch_sign_cms(
+    eng: &mut KalkanEngine,
+    payload_b64: &str,
+    detached: bool,
+    with_timestamp: bool,
+) -> WorkerResponse {
+    if !eng.signing_ready() {
+        return WorkerResponse::error(
+            "server-side signing is disabled (start worker with UNBATCH_KALKAN_SIGN_ENABLED=1)",
+        );
+    }
+    if payload_b64.len() > MAX_IPC_FRAME_BYTES {
+        return WorkerResponse::error("SignCms payload exceeds 2 MiB IPC limit");
+    }
+    let payload = match BASE64_STD.decode(payload_b64.as_bytes()) {
+        Ok(bytes) => bytes,
+        Err(e) => return WorkerResponse::error(format!("invalid payload_b64: {e}")),
+    };
+    if payload.is_empty() || payload.len() > MAX_SIGN_INPUT_BYTES {
+        return WorkerResponse::error(format!(
+            "SignCms decoded payload must be between 1 byte and {MAX_SIGN_INPUT_BYTES} bytes"
+        ));
+    }
+    match eng.sign_cms(&payload, detached, with_timestamp) {
+        Ok(sig_bytes) => {
+            let tsa_time_unix = if with_timestamp {
+                match eng.get_time_from_sig(&sig_bytes, KC_SIGN_CMS | KC_IN_DER) {
+                    Ok(ts) => ts,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to extract TSA timestamp from signed CMS");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            ensure_signed_response_fits_frame(WorkerResponse::signed(BASE64_STD.encode(&sig_bytes), tsa_time_unix))
+        }
+        Err(e) => WorkerResponse::error(e),
+    }
+}
+
+fn dispatch_sign_xml(
+    eng: &mut KalkanEngine,
+    xml: &str,
+    sign_node_id: Option<&str>,
+    parent_sign_node: Option<&str>,
+    parent_namespace: Option<&str>,
+    with_timestamp: bool,
+) -> WorkerResponse {
+    if !eng.signing_ready() {
+        return WorkerResponse::error(
+            "server-side signing is disabled (start worker with UNBATCH_KALKAN_SIGN_ENABLED=1)",
+        );
+    }
+    if xml.is_empty() || xml.len() > MAX_SIGN_INPUT_BYTES {
+        return WorkerResponse::error(format!(
+            "SignXml payload must be between 1 byte and {MAX_SIGN_INPUT_BYTES} bytes"
+        ));
+    }
+    match eng.sign_xml(xml, sign_node_id, parent_sign_node, parent_namespace, with_timestamp) {
+        Ok(signed_xml) => {
+            let tsa_time_unix = if with_timestamp {
+                match eng.get_time_from_sig(signed_xml.as_bytes(), 0) {
+                    Ok(ts) => ts,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to extract TSA timestamp from signed XML");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            ensure_signed_response_fits_frame(WorkerResponse::signed(
+                BASE64_STD.encode(signed_xml.as_bytes()),
+                tsa_time_unix,
+            ))
+        }
+        Err(e) => WorkerResponse::error(e),
     }
 }
 
@@ -122,7 +280,10 @@ fn dispatch_on_engine_thread(engine: &mut Option<KalkanEngine>, req: WorkerReque
         WorkerRequest::Health { .. } => {
             let library_loaded = engine.is_some();
             let crl_loaded = engine.as_ref().is_some_and(KalkanEngine::crl_loaded);
-            WorkerResponse::healthy(library_loaded, crl_loaded)
+            let crl_count = engine.as_ref().map_or(0, KalkanEngine::crl_count);
+            let signing_ready = engine.as_ref().is_some_and(KalkanEngine::signing_ready);
+            let tsa_configured = engine.as_ref().is_some_and(KalkanEngine::tsa_configured);
+            WorkerResponse::healthy(library_loaded, crl_loaded, crl_count, signing_ready, tsa_configured)
         }
         WorkerRequest::VerifyCms { cms_base64, expected_payload_b64, policy, revocation_mode, .. } => {
             let Some(eng) = engine.as_mut() else {
@@ -144,6 +305,34 @@ fn dispatch_on_engine_thread(engine: &mut Option<KalkanEngine>, req: WorkerReque
                 Err(e) => WorkerResponse::error(e.to_string()),
             }
         }
+        WorkerRequest::SignCms { payload_b64, detached, with_timestamp, .. } => {
+            let Some(eng) = engine.as_mut() else {
+                return WorkerResponse::error("libkalkancryptwr-64.so is not loaded");
+            };
+            dispatch_sign_cms(eng, &payload_b64, detached, with_timestamp)
+        }
+        WorkerRequest::SignXml { xml, sign_node_id, parent_sign_node, parent_namespace, with_timestamp, .. } => {
+            let Some(eng) = engine.as_mut() else {
+                return WorkerResponse::error("libkalkancryptwr-64.so is not loaded");
+            };
+            dispatch_sign_xml(
+                eng,
+                &xml,
+                sign_node_id.as_deref(),
+                parent_sign_node.as_deref(),
+                parent_namespace.as_deref(),
+                with_timestamp,
+            )
+        }
+        WorkerRequest::ReloadCrl { .. } => {
+            let Some(eng) = engine.as_mut() else {
+                return WorkerResponse::error("libkalkancryptwr-64.so is not loaded");
+            };
+            match eng.reload_crls_from_dir() {
+                Ok(crl_count) => WorkerResponse::crl_reloaded(crl_count),
+                Err(e) => WorkerResponse::error(e),
+            }
+        }
     }
 }
 
@@ -158,7 +347,27 @@ fn load_runtime_config_from_env() -> (PathBuf, KalkanRuntimeConfig) {
     let allow_disabled_revocation = std::env::var("UNBATCH_KALKAN_ALLOW_DISABLED_REVOCATION")
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
-    (socket_path, KalkanRuntimeConfig { library_path, ca_bundle_dir, crl_dir, ocsp_url, allow_disabled_revocation })
+    let sign_enabled = std::env::var("UNBATCH_KALKAN_SIGN_ENABLED")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let sign_key_path =
+        std::env::var("UNBATCH_KALKAN_SIGN_KEY_PATH").ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from);
+    let sign_key_password_file =
+        std::env::var("UNBATCH_KALKAN_SIGN_KEY_PASSWORD_FILE").ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from);
+    let sign_key_alias = std::env::var("UNBATCH_KALKAN_SIGN_ALIAS").ok().filter(|v| !v.trim().is_empty());
+    let tsa_url = std::env::var("UNBATCH_KALKAN_TSA_URL").ok().filter(|v| !v.trim().is_empty());
+
+    let signing = KalkanSigningConfig {
+        enabled: sign_enabled,
+        key_path: sign_key_path,
+        key_password_file: sign_key_password_file,
+        key_alias: sign_key_alias,
+        tsa_url,
+    };
+
+    (
+        socket_path,
+        KalkanRuntimeConfig { library_path, ca_bundle_dir, crl_dir, ocsp_url, allow_disabled_revocation, signing },
+    )
 }
 
 #[cfg(unix)]
@@ -276,6 +485,28 @@ fn is_authorized_unix_peer(stream: &tokio::net::UnixStream, expected_uid: u32) -
     }
 }
 
+#[cfg(any(unix, test))]
+async fn write_response_with_oversized_fallback<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    resp: &WorkerResponse,
+) -> Result<(), FrameError> {
+    match protocol::write_response(writer, resp).await {
+        Err(FrameError::Oversized(sz)) => {
+            tracing::warn!(
+                bytes = sz,
+                limit = MAX_IPC_FRAME_BYTES,
+                "worker response exceeded IPC frame limit; sending compact error"
+            );
+            protocol::write_response(
+                writer,
+                &WorkerResponse::error(format!("worker response ({sz} bytes) exceeds 2 MiB IPC frame limit")),
+            )
+            .await
+        }
+        other => other,
+    }
+}
+
 #[cfg(unix)]
 async fn handle_unix_connection(
     mut stream: tokio::net::UnixStream,
@@ -315,7 +546,8 @@ async fn handle_unix_connection(
             }
         }
     };
-    let _ = tokio::time::timeout(Duration::from_secs(3), protocol::write_response(&mut stream, &resp)).await;
+    let _ =
+        tokio::time::timeout(Duration::from_secs(3), write_response_with_oversized_fallback(&mut stream, &resp)).await;
 }
 
 #[cfg(unix)]
@@ -499,8 +731,196 @@ mod tests {
         let resp = dispatch_on_engine_thread(&mut engine, WorkerRequest::Health { v: IPC_PROTOCOL_VERSION });
         assert!(matches!(
             resp,
-            WorkerResponse::Healthy { v: IPC_PROTOCOL_VERSION, library_loaded: false, crl_loaded: false }
+            WorkerResponse::Healthy {
+                v: IPC_PROTOCOL_VERSION,
+                library_loaded: false,
+                crl_loaded: false,
+                crl_count: 0,
+                signing_ready: false,
+                tsa_configured: false,
+            }
         ));
+    }
+
+    #[test]
+    fn signing_and_reload_rpcs_refuse_when_unloaded_or_disabled() {
+        let mut engine: Option<KalkanEngine> = None;
+        let sign_cms_resp = dispatch_on_engine_thread(
+            &mut engine,
+            WorkerRequest::SignCms {
+                v: IPC_PROTOCOL_VERSION,
+                payload_b64: BASE64_STD.encode(b"payload"),
+                detached: true,
+                with_timestamp: false,
+            },
+        );
+        assert!(matches!(sign_cms_resp, WorkerResponse::Error { .. }));
+
+        let sign_xml_resp = dispatch_on_engine_thread(
+            &mut engine,
+            WorkerRequest::SignXml {
+                v: IPC_PROTOCOL_VERSION,
+                xml: "<doc/>".into(),
+                sign_node_id: None,
+                parent_sign_node: None,
+                parent_namespace: None,
+                with_timestamp: false,
+            },
+        );
+        assert!(matches!(sign_xml_resp, WorkerResponse::Error { .. }));
+
+        let reload_resp = dispatch_on_engine_thread(&mut engine, WorkerRequest::ReloadCrl { v: IPC_PROTOCOL_VERSION });
+        assert!(matches!(reload_resp, WorkerResponse::Error { .. }));
+    }
+
+    #[test]
+    fn dispatch_sign_cms_xml_and_disabled_gate_with_mock_engine() {
+        let _lock = crate::kalkan_ffi::tests::TEST_ENGINE_LOCK.blocking_lock();
+        crate::kalkan_ffi::tests::reset_mock_state(|_| {});
+        let mut engine = Some(crate::kalkan_ffi::tests::make_mock_engine(KalkanRuntimeConfig::default()));
+
+        // Loaded engine with signing disabled MUST refuse signing RPCs with a clear error.
+        let disabled_cms = dispatch_on_engine_thread(
+            &mut engine,
+            WorkerRequest::SignCms {
+                v: IPC_PROTOCOL_VERSION,
+                payload_b64: BASE64_STD.encode(b"payload"),
+                detached: true,
+                with_timestamp: false,
+            },
+        );
+        assert!(matches!(disabled_cms, WorkerResponse::Error { ref message, .. } if message.contains("disabled")));
+
+        let disabled_xml = dispatch_on_engine_thread(
+            &mut engine,
+            WorkerRequest::SignXml {
+                v: IPC_PROTOCOL_VERSION,
+                xml: "<doc/>".into(),
+                sign_node_id: None,
+                parent_sign_node: None,
+                parent_namespace: None,
+                with_timestamp: false,
+            },
+        );
+        assert!(matches!(disabled_xml, WorkerResponse::Error { ref message, .. } if message.contains("disabled")));
+
+        // After loading keystore + setting TSA URL, SignCms and SignXml return Signed with TSA timestamp.
+        let eng_ref = engine.as_mut().unwrap();
+        eng_ref.load_pkcs12_keystore(std::path::Path::new("/keys/server.p12"), b"pw", None).unwrap();
+        eng_ref.set_tsa_url("http://tsp.pki.gov.kz:80").unwrap();
+
+        let health = dispatch_on_engine_thread(&mut engine, WorkerRequest::Health { v: IPC_PROTOCOL_VERSION });
+        assert!(matches!(
+            health,
+            WorkerResponse::Healthy {
+                v: IPC_PROTOCOL_VERSION,
+                library_loaded: true,
+                crl_loaded: false,
+                crl_count: 0,
+                signing_ready: true,
+                tsa_configured: true,
+            }
+        ));
+
+        let cms_resp = dispatch_on_engine_thread(
+            &mut engine,
+            WorkerRequest::SignCms {
+                v: IPC_PROTOCOL_VERSION,
+                payload_b64: BASE64_STD.encode(b"pdf-bytes"),
+                detached: true,
+                with_timestamp: true,
+            },
+        );
+        assert!(matches!(
+            cms_resp,
+            WorkerResponse::Signed { v: IPC_PROTOCOL_VERSION, tsa_time_unix: Some(1_760_000_777), .. }
+        ));
+
+        let xml_resp = dispatch_on_engine_thread(
+            &mut engine,
+            WorkerRequest::SignXml {
+                v: IPC_PROTOCOL_VERSION,
+                xml: "<doc Id=\"n1\"/>".into(),
+                sign_node_id: Some("n1".into()),
+                parent_sign_node: Some("doc".into()),
+                parent_namespace: None,
+                with_timestamp: true,
+            },
+        );
+        assert!(matches!(
+            xml_resp,
+            WorkerResponse::Signed { v: IPC_PROTOCOL_VERSION, tsa_time_unix: Some(1_760_000_777), .. }
+        ));
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn dispatch_sign_cms_rejects_oversized_input_and_oversized_signed_output() {
+        let _lock = crate::kalkan_ffi::tests::TEST_ENGINE_LOCK.blocking_lock();
+        crate::kalkan_ffi::tests::reset_mock_state(|_| {});
+        let mut engine = Some(crate::kalkan_ffi::tests::make_mock_engine(KalkanRuntimeConfig::default()));
+        let eng_ref = engine.as_mut().unwrap();
+        eng_ref.load_pkcs12_keystore(std::path::Path::new("/keys/server.p12"), b"pw", None).unwrap();
+
+        // Oversized signing inputs (> MAX_SIGN_INPUT_BYTES) are rejected cleanly.
+        let big_cms_resp = dispatch_on_engine_thread(
+            &mut engine,
+            WorkerRequest::SignCms {
+                v: IPC_PROTOCOL_VERSION,
+                payload_b64: BASE64_STD.encode(vec![0x55; MAX_SIGN_INPUT_BYTES + 1]),
+                detached: false,
+                with_timestamp: false,
+            },
+        );
+        assert!(matches!(big_cms_resp, WorkerResponse::Error { .. }));
+
+        // Oversized signed output (1.8 MiB raw -> 2.4 MiB base64 > 2 MiB IPC frame) returns compact Error.
+        crate::kalkan_ffi::tests::reset_mock_state(|st| {
+            st.sign_data_output = vec![0xAA; 1_800 * 1024];
+        });
+        let oversized_out = dispatch_on_engine_thread(
+            &mut engine,
+            WorkerRequest::SignCms {
+                v: IPC_PROTOCOL_VERSION,
+                payload_b64: BASE64_STD.encode(b"small"),
+                detached: false,
+                with_timestamp: false,
+            },
+        );
+        assert!(
+            matches!(oversized_out, WorkerResponse::Error { ref message, .. } if message.contains("2 MiB IPC frame limit"))
+        );
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[tokio::test]
+    async fn write_response_with_oversized_fallback_sends_compact_error_frame() {
+        let huge = WorkerResponse::signed("A".repeat(MAX_IPC_FRAME_BYTES + 100), None);
+        let mut wire = Vec::new();
+        write_response_with_oversized_fallback(&mut wire, &huge).await.unwrap();
+        let len = usize::try_from(u32::from_be_bytes(wire[..4].try_into().unwrap())).unwrap();
+        assert_eq!(len, wire.len() - 4);
+        let decoded: WorkerResponse = serde_json::from_slice(&wire[4..]).unwrap();
+        assert!(matches!(decoded, WorkerResponse::Error { ref message, .. } if message.contains("exceeds 2 MiB")));
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[tokio::test]
+    async fn signing_enabled_fails_closed_when_library_or_keystore_unavailable() {
+        let _lock = crate::kalkan_ffi::tests::TEST_ENGINE_LOCK.lock().await;
+        let cfg = KalkanRuntimeConfig {
+            library_path: PathBuf::from("/nonexistent/libkalkancryptwr-64.so"),
+            signing: KalkanSigningConfig {
+                enabled: true,
+                key_path: Some(PathBuf::from("/nonexistent/key.p12")),
+                key_password_file: Some(PathBuf::from("/nonexistent/pass.txt")),
+                key_alias: None,
+                tsa_url: None,
+            },
+            ..Default::default()
+        };
+        let err = EngineHandle::spawn(cfg).err().unwrap();
+        assert_ne!(err.to_string(), "");
     }
 
     #[cfg_attr(miri, ignore)]
@@ -515,7 +935,14 @@ mod tests {
         let resp = handle.dispatch(WorkerRequest::Health { v: IPC_PROTOCOL_VERSION }).await;
         assert!(matches!(
             resp,
-            WorkerResponse::Healthy { v: IPC_PROTOCOL_VERSION, library_loaded: false, crl_loaded: false }
+            WorkerResponse::Healthy {
+                v: IPC_PROTOCOL_VERSION,
+                library_loaded: false,
+                crl_loaded: false,
+                crl_count: 0,
+                signing_ready: false,
+                tsa_configured: false,
+            }
         ));
         drop(handle);
         tokio::task::spawn_blocking(move || thread.join().unwrap()).await.unwrap();
@@ -604,7 +1031,14 @@ mod tests {
         let resp: WorkerResponse = serde_json::from_slice(&resp_buf).unwrap();
         assert!(matches!(
             resp,
-            WorkerResponse::Healthy { v: IPC_PROTOCOL_VERSION, library_loaded: false, crl_loaded: false }
+            WorkerResponse::Healthy {
+                v: IPC_PROTOCOL_VERSION,
+                library_loaded: false,
+                crl_loaded: false,
+                crl_count: 0,
+                signing_ready: false,
+                tsa_configured: false,
+            }
         ));
         drop(client);
 

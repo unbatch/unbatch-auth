@@ -4,6 +4,30 @@ All notable changes to `unbatch-auth` are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+### Added
+- `saml`: Pure-Rust, air-gap-safe SAML 2.0 Service Provider (`SamlProvider`, `SamlProviderConfig`, `SamlProviderResolver`) using `ring 0.17` + `flate2` (`rust_backend`) with Exclusive XML Canonicalization, strict anti-XSW defense, pinned IdP certificate SPKI verification, offline IdP metadata parsing, SP metadata XML generation, and HTTP-Redirect/POST `AuthnRequest` support.
+- `scim`: RFC 7643/7644 SCIM 2.0 provisioning (`ScimService`, `ScimGroupStore`, `MemoryScimGroupStore`, `scim_router`) with bounded filter parsing, PATCH operations (including Entra ID string-boolean quirks), RBAC group sync, and instant offboarding (disable -> revoke sessions/API tokens -> evict `SessionCache` -> delete).
+- `webauthn`: Minimal pure-Rust WebAuthn / Passkeys Level 2/3 verifier (`WebAuthnProvider`, `WebAuthnConfig`, `WebAuthnCredentialStore`, `MemoryWebAuthnStore`) using `ciborium` + `ring 0.17` (`ES256`, `ES384`, `EdDSA`, `RS256`), W3C L3 `backup_eligible` immutability, discoverable passkeys, and post-signature monotonic `signCount` clone detection.
+- `redb`: 100% pure-Rust ACID single-file embedded store (`RedbAuthStore`) implementing `UserStore`, `SessionStore`, `ChallengeStore`, `ApiTokenStore`, and `AuditSink` for single-node services without PostgreSQL.
+- `redis`: Pure-Rust Valkey / Redis ephemeral store (`RedisAuthStore`, `RedisAuthConfig`) with TLS-by-default (`rediss://` via `tokio-rustls`), atomic Lua scripts for `SessionStore` & `ChallengeStore`, and bounded RESP3 pub/sub `SessionCache` invalidation.
+- `kz` / `unbatch-kalkan-worker`: Opt-in server-side KalkanCrypt CMS/XML signing, TSA timestamping, and atomic offline CRL directory reload (`SignCms`, `SignXml`, `ReloadCrl`) with worker-local `.p12` keystore loading (private keys never cross IPC) and Miri-verified FFI bindings.
+- `@unbatch/kz-eds` (`clients/kz-eds-ts`): Added `encapsulate?: boolean` option (default `true`) on `buildNcaLayerSignRequest`, `signWithNcaLayer`, and `loginWithNcaLayer` to support detached CMS document signing alongside login flows.
+- Release automation: `.github/workflows/release.yml`, `.github/workflows/docs-next.yml`, and `scripts/release_meta.py` (with `cargo package`, `npm pack`, Linux `unbatch-kalkan-worker` tarballs, and SHA-256 verification).
+
+### Changed
+- Upgraded workspace `rand` to `0.10`, `libloading` to `0.9`, `deadpool-postgres` to `0.15`, `tokio-postgres-rustls` to `0.14`, and refreshed minor/patch dependencies.
+- Hardened HTTP cookie header builders (`build_session_cookie_header`, `build_csrf_cookie_header`, and clear helpers) with explicit attribute validation against control characters and `;` (compatible with `cookie 0.18.4`).
+- Added `UserStore::list_users` and `UserStore::delete_user` (implemented across `MemoryAuthStore`, `PgAuthStore`, and `RedbAuthStore`).
+
+## [0.1.1] - 2026-12-17
+
+### Added
+- Post-quantum TLS (`X25519MLKEM768`) helpers (`feature = "tls-aws-lc-rs"`), `@unbatch/kz-eds` browser client (`clients/kz-eds-ts`), `docs/nav.json`, and store hardening.
+
+## [0.1.0] - 2026-12-15
+
 ### Added
 - Core `#![forbid(unsafe_code)]` library crate `unbatch-auth` with country- and product-agnostic `Principal`, `UserRecord`, `SessionRecord`, `AuthError`, `AuthConfig::validate()`, `AuthService::try_new`, and RFC 7807 `ProblemDetails` (`urn:unbatch:auth:*`).
 - `local`: OWASP 2024+ Argon2id password hashing in cancel-safe bounded `spawn_blocking`, dummy-hash timing-attack defense, sliding-window per-IP and polling rate limiting, account lockout, opaque 256-bit SHA-256 sessions, live attribute refresh, and atomic session rotation / step-up elevation.

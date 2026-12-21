@@ -119,6 +119,29 @@ pub enum WorkerRequest {
         policy: KzKeyUsagePolicy,
         revocation_mode: RevocationMode,
     },
+    SignCms {
+        #[serde(default = "default_wire_version")]
+        v: u8,
+        payload_b64: String,
+        detached: bool,
+        with_timestamp: bool,
+    },
+    SignXml {
+        #[serde(default = "default_wire_version")]
+        v: u8,
+        xml: String,
+        #[serde(default)]
+        sign_node_id: Option<String>,
+        #[serde(default)]
+        parent_sign_node: Option<String>,
+        #[serde(default)]
+        parent_namespace: Option<String>,
+        with_timestamp: bool,
+    },
+    ReloadCrl {
+        #[serde(default = "default_wire_version")]
+        v: u8,
+    },
     Health {
         #[serde(default = "default_wire_version")]
         v: u8,
@@ -128,7 +151,12 @@ pub enum WorkerRequest {
 impl WorkerRequest {
     pub fn protocol_version(&self) -> u8 {
         match self {
-            Self::VerifyCms { v, .. } | Self::VerifyXml { v, .. } | Self::Health { v } => *v,
+            Self::VerifyCms { v, .. }
+            | Self::VerifyXml { v, .. }
+            | Self::SignCms { v, .. }
+            | Self::SignXml { v, .. }
+            | Self::ReloadCrl { v }
+            | Self::Health { v } => *v,
         }
     }
 }
@@ -140,6 +168,18 @@ pub enum WorkerResponse {
         #[serde(default = "default_wire_version")]
         v: u8,
         cert: KzVerifiedCert,
+    },
+    Signed {
+        #[serde(default = "default_wire_version")]
+        v: u8,
+        signature_b64: String,
+        #[serde(default)]
+        tsa_time_unix: Option<i64>,
+    },
+    CrlReloaded {
+        #[serde(default = "default_wire_version")]
+        v: u8,
+        crl_count: usize,
     },
     Rejected {
         #[serde(default = "default_wire_version")]
@@ -157,12 +197,26 @@ pub enum WorkerResponse {
         v: u8,
         library_loaded: bool,
         crl_loaded: bool,
+        #[serde(default)]
+        crl_count: usize,
+        #[serde(default)]
+        signing_ready: bool,
+        #[serde(default)]
+        tsa_configured: bool,
     },
 }
 
 impl WorkerResponse {
     pub fn ok(cert: KzVerifiedCert) -> Self {
         Self::Ok { v: IPC_PROTOCOL_VERSION, cert }
+    }
+
+    pub fn signed(signature_b64: String, tsa_time_unix: Option<i64>) -> Self {
+        Self::Signed { v: IPC_PROTOCOL_VERSION, signature_b64, tsa_time_unix }
+    }
+
+    pub fn crl_reloaded(crl_count: usize) -> Self {
+        Self::CrlReloaded { v: IPC_PROTOCOL_VERSION, crl_count }
     }
 
     pub fn rejected(code: KzRejectCode, reason: String) -> Self {
@@ -173,8 +227,18 @@ impl WorkerResponse {
         Self::Error { v: IPC_PROTOCOL_VERSION, message: message.into() }
     }
 
-    pub fn healthy(library_loaded: bool, crl_loaded: bool) -> Self {
-        Self::Healthy { v: IPC_PROTOCOL_VERSION, library_loaded, crl_loaded }
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "wire health status carries independent worker readiness flags"
+    )]
+    pub fn healthy(
+        library_loaded: bool,
+        crl_loaded: bool,
+        crl_count: usize,
+        signing_ready: bool,
+        tsa_configured: bool,
+    ) -> Self {
+        Self::Healthy { v: IPC_PROTOCOL_VERSION, library_loaded, crl_loaded, crl_count, signing_ready, tsa_configured }
     }
 }
 
@@ -329,5 +393,53 @@ mod tests {
         let rej_json = r#"{"status":"rejected","v":1,"code":"certificate_revoked","reason":"revoked"}"#;
         let resp_rej: WorkerResponse = serde_json::from_str(rej_json).unwrap();
         assert!(matches!(resp_rej, WorkerResponse::Rejected { v: 1, code: KzRejectCode::CertificateRevoked, .. }));
+
+        // Additive signing, TSA, CRL reload, and extended health wire contracts
+        let sign_cms_json = r#"{"op":"sign_cms","v":1,"payload_b64":"aGVsbG8=","detached":true,"with_timestamp":true}"#;
+        let req_sign_cms: WorkerRequest = serde_json::from_str(sign_cms_json).unwrap();
+        assert!(matches!(req_sign_cms, WorkerRequest::SignCms { v: 1, detached: true, with_timestamp: true, .. }));
+
+        let sign_xml_json = r#"{"op":"sign_xml","v":1,"xml":"<doc/>","sign_node_id":"id1","parent_sign_node":"doc","parent_namespace":null,"with_timestamp":false}"#;
+        let req_sign_xml: WorkerRequest = serde_json::from_str(sign_xml_json).unwrap();
+        assert!(matches!(
+            req_sign_xml,
+            WorkerRequest::SignXml {
+                v: 1,
+                sign_node_id: Some(ref node),
+                parent_sign_node: Some(ref parent),
+                parent_namespace: None,
+                with_timestamp: false,
+                ..
+            } if node == "id1" && parent == "doc"
+        ));
+
+        let reload_json = r#"{"op":"reload_crl","v":1}"#;
+        let req_reload: WorkerRequest = serde_json::from_str(reload_json).unwrap();
+        assert!(matches!(req_reload, WorkerRequest::ReloadCrl { v: 1 }));
+
+        let signed_json = r#"{"status":"signed","v":1,"signature_b64":"U0lH","tsa_time_unix":1760000123}"#;
+        let resp_signed: WorkerResponse = serde_json::from_str(signed_json).unwrap();
+        assert!(matches!(
+            resp_signed,
+            WorkerResponse::Signed { v: 1, ref signature_b64, tsa_time_unix: Some(1_760_000_123) } if signature_b64 == "U0lH"
+        ));
+
+        let crl_reloaded_json = r#"{"status":"crl_reloaded","v":1,"crl_count":2}"#;
+        let resp_crl: WorkerResponse = serde_json::from_str(crl_reloaded_json).unwrap();
+        assert!(matches!(resp_crl, WorkerResponse::CrlReloaded { v: 1, crl_count: 2 }));
+
+        let healthy_legacy_json = r#"{"status":"healthy","v":1,"library_loaded":true,"crl_loaded":false}"#;
+        let resp_h_legacy: WorkerResponse = serde_json::from_str(healthy_legacy_json).unwrap();
+        assert!(matches!(
+            resp_h_legacy,
+            WorkerResponse::Healthy {
+                v: 1,
+                library_loaded: true,
+                crl_loaded: false,
+                crl_count: 0,
+                signing_ready: false,
+                tsa_configured: false,
+            }
+        ));
     }
 }

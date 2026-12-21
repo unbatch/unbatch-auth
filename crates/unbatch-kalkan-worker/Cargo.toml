@@ -9,7 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-unbatch-auth = { version = "0.1.0", path = "../unbatch-auth", default-features = false, features = ["kz-parse"] }
+unbatch-auth = { version = "0.2.0", path = "../unbatch-auth", default-features = false, features = ["kz-parse"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -18,7 +18,7 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 base64.workspace = true
 subtle.workspace = true
-libloading = "0.8"
+libloading = "0.9"
 
 [lints]
 workspace = true

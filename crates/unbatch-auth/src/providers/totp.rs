@@ -1,8 +1,10 @@
 use std::fmt::{self, Write as _};
 
 use hmac::{Hmac, KeyInit as _, Mac};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng as _;
+use rand::TryRng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use sha1::Sha1;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -59,7 +61,9 @@ pub(crate) fn create_enrollment_internal(
     recovery_code_count: usize,
 ) -> Result<CreatedTotpEnrollment, AuthError> {
     let mut secret = Zeroizing::new([0u8; 20]);
-    OsRng.fill_bytes(&mut *secret);
+    SysRng
+        .try_fill_bytes(&mut *secret)
+        .map_err(|e| AuthError::storage_with_source("CSPRNG TOTP secret generation failed", e))?;
 
     let b32 = Zeroizing::new(base32_encode(&*secret));
     let encrypted_secret = master_key.encrypt_aead(TOTP_DOMAIN_INFO, user_id.as_bytes(), &*secret)?;
@@ -209,7 +213,7 @@ fn generate_raw_recovery_codes(count: usize) -> Vec<SecretString> {
     let mut codes = Vec::with_capacity(count);
     for _ in 0..count {
         let mut raw = [0u8; 8];
-        OsRng.fill_bytes(&mut raw);
+        UnwrapErr(SysRng).fill_bytes(&mut raw);
         let mut code = String::with_capacity(9);
         for (i, &b) in raw.iter().enumerate() {
             if i == 4 {
