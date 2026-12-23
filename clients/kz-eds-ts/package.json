@@ -1,6 +1,6 @@
 {
   "name": "@unbatch/kz-eds",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Zero-dependency TypeScript browser client for Kazakhstan NCA EDS authentication (NCALayer / OpenNCALayer WebSocket + eGov Mobile QR + offline ISO/IEC 18004 SVG QR encoder) compatible with unbatch-auth",
   "license": "Apache-2.0",
   "type": "module",

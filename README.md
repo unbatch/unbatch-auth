@@ -9,7 +9,7 @@ Compact, modular, zero-copyleft Rust authentication, session management, MFA (TO
 WebAuthn / Passkeys, SAML 2.0, SCIM 2.0, SIEM CEF/Syslog audit, OIDC, LDAP/Active Directory,
 embedded `redb` & Valkey/Redis backends, and optional Kazakhstan NCA EDS (`feature = "kz"`) library.
 
-> **Status:** Public open-source release (`v0.2.1`, `Apache-2.0`). Zero-copyleft, `#![forbid(unsafe_code)]` in core `unbatch-auth`.
+> **Status:** Public open-source release (`v0.2.2`, `Apache-2.0`). Zero-copyleft, `#![forbid(unsafe_code)]` in core `unbatch-auth`.
 
 ---
 

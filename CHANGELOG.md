@@ -4,6 +4,11 @@ All notable changes to `unbatch-auth` are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-24
+
+### Fixed
+- `ldap` + `totp`: Fixed `AuthService::strip_ldap_collision_suffix` (used during `disable_totp` LDAP re-authentication) so `external_provider = "ldap:<slug>"` strips both `@ldap:<slug>` / `@ldap:<slug>_<8hex>` and short slug suffixes `@<slug>` / `@<slug>_<8hex>` while preserving non-matching UPNs and guarding against empty directory names.
+
 ## [0.2.1] - 2026-12-24
 
 ### Security

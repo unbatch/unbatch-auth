@@ -2741,19 +2741,34 @@ impl AuthService {
 
     #[cfg(all(feature = "ldap", feature = "totp"))]
     fn strip_ldap_collision_suffix<'a>(username: &'a str, ext_prov: &str) -> &'a str {
-        let exact_marker = format!("@{ext_prov}");
-        if let Some(base) = username.strip_suffix(&exact_marker)
-            && !base.is_empty()
-        {
+        fn strip_for_tag<'a>(username: &'a str, tag: &str) -> Option<&'a str> {
+            if tag.is_empty() {
+                return None;
+            }
+            let exact_marker = format!("@{tag}");
+            if let Some(base) = username.strip_suffix(&exact_marker)
+                && !base.is_empty()
+            {
+                return Some(base);
+            }
+            let suffixed_marker = format!("@{tag}_");
+            if let Some(pos) = username.rfind(&suffixed_marker) {
+                let base = &username[..pos];
+                let suffix = &username[pos + suffixed_marker.len()..];
+                if !base.is_empty() && suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Some(base);
+                }
+            }
+            None
+        }
+
+        if let Some(base) = strip_for_tag(username, ext_prov) {
             return base;
         }
-        let suffixed_marker = format!("@{ext_prov}_");
-        if let Some(pos) = username.rfind(&suffixed_marker) {
-            let base = &username[..pos];
-            let suffix = &username[pos + suffixed_marker.len()..];
-            if !base.is_empty() && suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return base;
-            }
+        if let Some(dir_name) = ext_prov.strip_prefix("ldap:")
+            && let Some(base) = strip_for_tag(username, dir_name)
+        {
+            return base;
         }
         username
     }
@@ -4042,6 +4057,39 @@ mod tests {
         assert_eq!(normalize_mount_prefix("/auth/"), "/auth");
         assert_eq!(normalize_mount_prefix("//auth"), "/auth");
         assert_eq!(normalize_mount_prefix(" //auth/// "), "/auth");
+    }
+}
+
+#[cfg(all(test, feature = "ldap", feature = "totp"))]
+mod ldap_collision_suffix_tests {
+    use super::AuthService;
+
+    #[test]
+    fn strip_ldap_collision_suffix_handles_prefixed_slug_and_guards() {
+        assert_eq!(AuthService::strip_ldap_collision_suffix("alice@ldap:corp-ad", "ldap:corp-ad"), "alice");
+        assert_eq!(AuthService::strip_ldap_collision_suffix("alice@ldap:corp-ad_deadbeef", "ldap:corp-ad"), "alice");
+        assert_eq!(AuthService::strip_ldap_collision_suffix("alice@corp-ad", "ldap:corp-ad"), "alice");
+        assert_eq!(AuthService::strip_ldap_collision_suffix("alice@corp-ad_deadbeef", "ldap:corp-ad"), "alice");
+        assert_eq!(AuthService::strip_ldap_collision_suffix("alice@ldap", "ldap"), "alice");
+        assert_eq!(AuthService::strip_ldap_collision_suffix("alice@ldap_0123abcd", "ldap"), "alice");
+
+        // Non-matching UPN must be preserved verbatim.
+        assert_eq!(AuthService::strip_ldap_collision_suffix("alice@example.com", "ldap:corp-ad"), "alice@example.com");
+        // Empty directory name / empty provider guard must never strip `@` or `@_<8hex>`.
+        assert_eq!(AuthService::strip_ldap_collision_suffix("alice@corp-ad", "ldap:"), "alice@corp-ad");
+        assert_eq!(AuthService::strip_ldap_collision_suffix("alice@_deadbeef", "ldap:"), "alice@_deadbeef");
+        assert_eq!(AuthService::strip_ldap_collision_suffix("alice@", "ldap:"), "alice@");
+        assert_eq!(AuthService::strip_ldap_collision_suffix("alice@_deadbeef", ""), "alice@_deadbeef");
+        // Empty base or malformed hex suffix must not be stripped.
+        assert_eq!(AuthService::strip_ldap_collision_suffix("@corp-ad", "ldap:corp-ad"), "@corp-ad");
+        assert_eq!(
+            AuthService::strip_ldap_collision_suffix("alice@corp-ad_nothex00", "ldap:corp-ad"),
+            "alice@corp-ad_nothex00"
+        );
+        assert_eq!(
+            AuthService::strip_ldap_collision_suffix("alice@corp-ad_deadbee", "ldap:corp-ad"),
+            "alice@corp-ad_deadbee"
+        );
     }
 }
 
