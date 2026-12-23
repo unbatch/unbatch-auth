@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { encodeQrMatrix, qrToSvgPath, qrToSvgString, type QrEccLevel, type QrMatrix } from '../src/qrSvg';
+import { encodeQrMatrix, qrToSvgPath, qrToSvgString, type QrEccLevel, type QrMatrix } from '../src/qrSvg.js';
 
 // Independent ISO/IEC 18004 table + Reed-Solomon syndrome verifier for QR Versions 1–20 (ECC L & M).
 const RS_EC_PER_BLOCK: Record<QrEccLevel, readonly number[]> = {

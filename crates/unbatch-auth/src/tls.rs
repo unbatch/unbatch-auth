@@ -48,7 +48,8 @@ pub fn is_pq_kx_group(group: rustls::NamedGroup) -> bool {
 ///   hybrid post-quantum `X25519MLKEM768` is preferred first for TLS 1.3 key exchange.
 ///   When `pqc` is `false`, post-quantum key-exchange groups are stripped while classical
 ///   ECDHE groups (`X25519`, `secp256r1`, `secp384r1`) remain available.
-/// - Without `tls-aws-lc-rs`: uses `ring` (zero-CMake default, classical ECDHE only).
+/// - Without `tls-aws-lc-rs`: uses `ring` (TLS default, classical ECDHE only; note that the
+///   separate `oidc` feature compiles `aws-lc-rs` via `jsonwebtoken 10.4`).
 #[cfg(any(feature = "ldap", feature = "cef", feature = "postgres", feature = "redis", feature = "tls-aws-lc-rs"))]
 #[must_use]
 pub fn build_rustls_provider(pqc: bool) -> rustls::crypto::CryptoProvider {
@@ -56,11 +57,11 @@ pub fn build_rustls_provider(pqc: bool) -> rustls::crypto::CryptoProvider {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     #[cfg(not(feature = "tls-aws-lc-rs"))]
     let mut provider = {
-        // Using rustls's `ring` provider as the default fallback avoids `aws-lc-rs`'s
-        // CMake/C++ build toolchain requirements on Windows/air-gapped hosts for OSS users.
+        // Using rustls's `ring` provider as the TLS default avoids pulling `aws-lc-rs` into
+        // `aws-lc-sys`-free builds (when `oidc` and `tls-aws-lc-rs` are both disabled).
         #[expect(
             deprecated,
-            reason = "ring fallback avoids aws-lc-rs CMake/C++ build dependencies unless tls-aws-lc-rs is enabled"
+            reason = "ring TLS default avoids aws-lc-rs in builds without tls-aws-lc-rs (and without oidc)"
         )]
         rustls::crypto::ring::default_provider()
     };
@@ -143,7 +144,7 @@ fn resolve_crypto_provider_with(
 /// If the host application has already installed a process-global
 /// [`rustls::crypto::CryptoProvider`] (for example, `aws-lc-rs` with `X25519MLKEM768`),
 /// it is respected automatically; otherwise falls back to `aws-lc-rs` (with feature
-/// `tls-aws-lc-rs`) or `ring` (zero-CMake default).
+/// `tls-aws-lc-rs`) or `ring` (the default `rustls` TLS provider).
 #[cfg(any(feature = "ldap", feature = "cef", feature = "postgres"))]
 pub(crate) fn build_rustls_client_config(extra_ca_pem: Option<&str>) -> Result<rustls::ClientConfig, AuthError> {
     use rustls_pki_types::CertificateDer;

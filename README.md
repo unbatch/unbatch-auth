@@ -9,7 +9,7 @@ Compact, modular, zero-copyleft Rust authentication, session management, MFA (TO
 WebAuthn / Passkeys, SAML 2.0, SCIM 2.0, SIEM CEF/Syslog audit, OIDC, LDAP/Active Directory,
 embedded `redb` & Valkey/Redis backends, and optional Kazakhstan NCA EDS (`feature = "kz"`) library.
 
-> **Status:** Public open-source release (`v0.2.0`, `Apache-2.0`). Zero-copyleft, `#![forbid(unsafe_code)]` in core `unbatch-auth`.
+> **Status:** Public open-source release (`v0.2.1`, `Apache-2.0`). Zero-copyleft, `#![forbid(unsafe_code)]` in core `unbatch-auth`.
 
 ---
 
@@ -91,7 +91,7 @@ flowchart LR
 
 ## Key Properties
 
-- **100% Safe Rust, `#![forbid(unsafe_code)]`** in `unbatch-auth` — default and global builds require zero system C libraries (no OpenSSL / `libldap` / `libpq`; `rustls` + `ring` throughout).
+- **100% Safe Rust, `#![forbid(unsafe_code)]`** in `unbatch-auth` — zero system C libraries (no OpenSSL / `libldap` / `libpq`). TLS (`rustls`), `saml`, and `webauthn` default to `ring` (`tls-aws-lc-rs` is opt-in for PQC `X25519MLKEM768`), while `oidc` uses `jsonwebtoken 10.4` (`aws-lc-rs`, compiled from bundled source; requires NASM or `AWS_LC_SYS_PREBUILT_NASM=1` on Windows x86_64 MSVC; disable `oidc` via `--no-default-features` for `aws-lc-sys`-free builds).
 - **Zero-Copyleft (`Apache-2.0`)** — enforced via `cargo deny check` (MIT / Apache-2.0 / BSD / ISC only; zero GPL/AGPL/SSPL/BSL).
 - **Product- and Country-Agnostic Core** — `Principal`, `UserRecord`, `AuditEvent`, and the PostgreSQL schema contain **no** product domain types and **no** hardcoded regional identifiers (like `iin`/`bin`). Products opt in to custom attributes via `Principal::attributes`, `UserStore::find_by_attribute`, `OidcProviderConfig::attribute_claims`, `LdapConfig::attribute_map`, `KzConfig::with_iin_bin_attributes`, and `CefFormatter::custom_fields`.
 - **Modular Cargo Features**:
@@ -99,7 +99,7 @@ flowchart LR
 | Feature | Default | Purpose |
 |---|:---:|---|
 | `local` | Yes | Argon2id (`m=19456`, `t=2`, `p=1`) in cancel-safe bounded `spawn_blocking`, dummy-hash timing defense, `PasswordPolicy`, `ensure_bootstrap_admin`, `change_password`, per-IP/per-account lockout, opaque SHA-256 sessions + optional bounded `SessionCache` |
-| `oidc` | Yes | OIDC Relying Party: Authorization Code + PKCE `S256` + provider-bound Login CSRF cookie + `state`/`nonce`, Discovery + resilient JWKS cache, dynamic `OidcProviderResolver`, live `probe()`, custom CA, strict asymmetric JWT checks (`RS*`/`ES*`/`EdDSA` only; `none`/`HS*` rejected), RP-Initiated Logout (`logout_with_redirect` / `build_oidc_logout_url`) |
+| `oidc` | Yes | OIDC Relying Party: Authorization Code + PKCE `S256` + provider-bound Login CSRF cookie + `state`/`nonce`, Discovery + resilient JWKS cache, dynamic `OidcProviderResolver`, live `probe()`, custom CA, strict asymmetric JWT checks (`RS256`/`ES256`/`EdDSA` only; `none`/`HS*` rejected), RP-Initiated Logout (`logout_with_redirect` / `build_oidc_logout_url`) |
 | `cef` | Yes | CEF 0 + Syslog RFC 5424 formatter (log-injection escaped, opt-in PII masking) + bounded `AuditDispatcher` + File (CEF/Syslog/JSONL), UDP, TCP, and TLS (custom CA, configurable `SiemFraming`) sinks |
 | `totp` | No | RFC 6238 HMAC-SHA1 TOTP (6 digits, 30s, ±1 window, `totp_last_step` replay defense), XChaCha20-Poly1305 AEAD secret encryption with HKDF + AAD=`user_id`, keyed HMAC-SHA256 recovery codes, 2-step MFA flow, self-service enroll/confirm/dual-factor disable, `admin_reset_totp`, `step_up_totp` |
 | `ldap` | No | Multi-directory Active Directory / FreeIPA / ALD Pro (`ldaps://` or StartTLS + custom CA, plaintext forbidden by default, dynamic `LdapProviderResolver`, live `probe()`, RFC 4515 filter escaping, immutable `objectGUID`, AD `userAccountControl` disabled check, AD nested groups via `1.2.840.113556.1.4.1941`) |

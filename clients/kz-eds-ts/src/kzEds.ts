@@ -1,7 +1,7 @@
 // Zero-dependency Kazakhstan NCA EDS browser client (NCALayer / OpenNCALayer WebSocket + eGov Mobile QR)
 // compatible with `unbatch-auth` (`feature = "kz"`).
 
-import { qrToSvgPath, type QrSvgPath } from './qrSvg';
+import { qrToSvgPath, type QrSvgPath } from './qrSvg.js';
 
 export const NCALAYER_WS_URL = 'wss://127.0.0.1:13579/';
 export const DEFAULT_KZ_BASE_PATH = '/auth/kz';

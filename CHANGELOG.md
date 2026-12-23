@@ -4,6 +4,18 @@ All notable changes to `unbatch-auth` are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-24
+
+### Security
+- `oidc`: Upgraded `jsonwebtoken` from `9.3.1` to `10.4.0` (`aws_lc_rs` backend) to resolve `CVE-2026-25537` / `GHSA-h395-gr6q-cpjc`.
+
+### Added
+- `oidc`: Added `OidcVerifiedIdentity::amr` (parsed from verified ID token RFC 8176 `amr` claims, gracefully ignoring non-string entries) and `OidcVerifiedIdentity::asserts_strong_mfa()` (fail-closed check for `mfa`, `hwk`, `otp`, `totp`, `fido`).
+
+### Fixed
+- `@unbatch/kz-eds` (`clients/kz-eds-ts`): Emit compiled ESM JavaScript and TypeScript declarations (`dist/*.js` + `dist/*.d.ts`) with explicit `.js` relative import specifiers, `main`/`types`/`exports` pointing to `./dist/*`, and automatic `prepack` build so standard Node.js ESM and `tsc --moduleResolution nodenext` consumers work out of the box.
+- Updated `docs/index.md` (documenting `saml`, `scim`, `webauthn`, `redb`, `redis` features) and `docs/integration-guide.md` (`0.2` dependency snippets).
+
 ## [0.2.0] - 2026-12-22
 
 ### Added

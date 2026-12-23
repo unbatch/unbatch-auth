@@ -95,7 +95,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          (cd clients/kz-eds-ts && npm pack --pack-destination ../../dist)
+          (
+            cd clients/kz-eds-ts
+            npm ci --ignore-scripts
+            npm pack --pack-destination ../../dist
+            node --input-type=module -e "import * as m from './dist/index.js'; if (Object.keys(m).length === 0) process.exit(1);"
+          )
           TGZ_FILE="$(basename dist/*.tgz)"
           (cd dist && sha256sum "${TGZ_FILE}" > "${TGZ_FILE}.sha256")
           cat "dist/${TGZ_FILE}.sha256"

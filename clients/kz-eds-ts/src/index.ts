@@ -1,2 +1,2 @@
-export * from './kzEds';
-export * from './qrSvg';
+export * from './kzEds.js';
+export * from './qrSvg.js';

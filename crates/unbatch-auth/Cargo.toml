@@ -32,7 +32,9 @@ webauthn = ["dep:ciborium", "dep:ring", "dep:url"]
 redb = ["dep:redb"]
 redis = ["dep:redis", "dep:rustls", "tokio/macros"]
 # Opt-in post-quantum (`X25519MLKEM768`) `aws-lc-rs` crypto provider and fallback when no
-# process-global `rustls::crypto::CryptoProvider` is installed. Default remains zero-CMake `ring`.
+# process-global `rustls::crypto::CryptoProvider` is installed. TLS (`rustls`), `saml`, and
+# `webauthn` default to `ring`; the `oidc` feature uses `jsonwebtoken 10.4` (`aws-lc-rs`,
+# compiled from bundled source; disable `oidc` via `--no-default-features` for `aws-lc-sys`-free builds).
 tls-aws-lc-rs = ["dep:rustls", "rustls/aws_lc_rs", "rustls/prefer-post-quantum", "tokio-rustls?/aws_lc_rs", "ldap3?/tls-rustls-aws-lc-rs"]
 test-utils = []
 
@@ -58,7 +60,7 @@ uuid.workspace = true
 argon2 = { version = "0.5", features = ["std"], optional = true }
 sha1 = { version = "0.11", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"], optional = true }
-jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"], optional = true }
+jsonwebtoken = { version = "10.4", default-features = false, features = ["use_pem", "aws_lc_rs"], optional = true }
 url = { version = "2", optional = true }
 roxmltree = { workspace = true, optional = true }
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"], optional = true }

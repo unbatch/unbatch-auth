@@ -262,8 +262,24 @@ pub struct OidcVerifiedIdentity {
     pub display_name: Option<String>,
     pub groups: BTreeSet<String>,
     pub attributes: BTreeMap<String, String>,
+    /// RFC 8176 `amr` (Authentication Methods References) values parsed from the verified ID token.
+    pub amr: Vec<String>,
     pub id_token_raw: SecretString,
     pub redirect_to: Option<String>,
+}
+
+impl OidcVerifiedIdentity {
+    /// Returns `true` when the verified ID token's RFC 8176 `amr` claim asserts strong MFA
+    /// (`mfa`, `hwk`, `otp`, `totp`, or `fido`, matched case-insensitively after trimming).
+    ///
+    /// Fail-closed (`false`) when `amr` is absent, empty, or contains only single-factor / weak
+    /// methods such as `pwd`, `swk`, `sms`, `tel`, or `kba`.
+    #[must_use]
+    pub fn asserts_strong_mfa(&self) -> bool {
+        self.amr
+            .iter()
+            .any(|m| matches!(m.trim().to_ascii_lowercase().as_str(), "mfa" | "hwk" | "otp" | "totp" | "fido"))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -351,6 +367,11 @@ impl OidcProvider {
     /// # Errors
     /// Returns [`AuthError::Config`] if the provider configuration, URLs, or custom CA PEM are invalid.
     pub fn new(mut config: OidcProviderConfig) -> Result<Self, AuthError> {
+        // Guard against `jsonwebtoken 10.x` panicking if a downstream workspace unifies both
+        // `jsonwebtoken/aws_lc_rs` and `jsonwebtoken/rust_crypto`. Respects any host-installed
+        // provider because `OnceLock::set` is a no-op when already initialized.
+        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+
         if config.name.is_empty() || config.name != config.name.trim() || config.name.chars().any(char::is_control) {
             return Err(AuthError::config(
                 "OIDC provider name cannot be empty, contain control characters, or have leading/trailing whitespace",
@@ -692,6 +713,8 @@ impl OidcProvider {
         id_token: &str,
         expected_nonce: &str,
     ) -> Result<serde_json::Map<String, Value>, AuthError> {
+        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+
         if expected_nonce.trim().is_empty() {
             return Err(AuthError::InvalidCredentials);
         }
@@ -876,6 +899,15 @@ impl OidcProvider {
             }
         }
 
+        let amr = claims.get("amr").and_then(Value::as_array).map_or_default(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
+
         Ok(OidcVerifiedIdentity {
             provider: self.config.name.clone(),
             subject,
@@ -884,6 +916,7 @@ impl OidcProvider {
             display_name,
             groups,
             attributes,
+            amr,
             id_token_raw: SecretString::new(id_token_raw),
             redirect_to,
         })
@@ -1017,5 +1050,70 @@ mod tests {
         let selected = select_jwk(&keys, Some("ed-sig-1"), Algorithm::EdDSA).expect("valid Ed25519 sig key must parse");
         assert_eq!(selected.common.key_id.as_deref(), Some("ed-sig-1"));
         assert!(select_jwk(&keys, None, Algorithm::EdDSA).is_some());
+    }
+
+    #[test]
+    fn extract_identity_parses_amr_and_asserts_strong_mfa_fail_closed() {
+        let mut cfg =
+            OidcProviderConfig::new("corp", "https://idp.example.com", "client", "https://app.example.com/callback");
+        cfg.require_email_verified = false;
+        let provider = OidcProvider::new(cfg).unwrap();
+
+        let extract = |claims: Value| {
+            let map = claims.as_object().cloned().unwrap();
+            provider.extract_identity(&map, "raw-id-token".into(), None).unwrap()
+        };
+
+        // Strong MFA indicators (including mixed case / whitespace normalization).
+        let id_mfa = extract(serde_json::json!({"sub": "u1", "amr": ["pwd", "mfa"]}));
+        assert_eq!(id_mfa.amr, vec!["pwd", "mfa"]);
+        assert!(id_mfa.asserts_strong_mfa());
+
+        let id_hwk = extract(serde_json::json!({"sub": "u1", "amr": ["hwk"]}));
+        assert_eq!(id_hwk.amr, vec!["hwk"]);
+        assert!(id_hwk.asserts_strong_mfa());
+
+        let id_otp = extract(serde_json::json!({"sub": "u1", "amr": ["otp"]}));
+        assert_eq!(id_otp.amr, vec!["otp"]);
+        assert!(id_otp.asserts_strong_mfa());
+
+        for indicator in ["OTP", "  TOTP ", "fido", "MFA", "HwK"] {
+            let id = extract(serde_json::json!({"sub": "u1", "amr": [indicator]}));
+            assert!(id.asserts_strong_mfa(), "indicator {indicator:?} must assert strong MFA");
+        }
+
+        // Weak / single-factor methods (`pwd`, `sms`, `tel`, `kba`, `swk`, blank) -> fail closed.
+        let id_pwd = extract(serde_json::json!({"sub": "u1", "amr": ["pwd"]}));
+        assert_eq!(id_pwd.amr, vec!["pwd"]);
+        assert!(!id_pwd.asserts_strong_mfa());
+
+        for weak in ["sms", "tel", "kba", "swk", "SWK", "", "   "] {
+            let id = extract(serde_json::json!({"sub": "u1", "amr": [weak]}));
+            assert!(!id.asserts_strong_mfa(), "weak/single-factor indicator {weak:?} must NOT assert strong MFA");
+        }
+
+        // Absent `amr` -> empty and fail closed.
+        let id_absent = extract(serde_json::json!({"sub": "u1"}));
+        assert_eq!(id_absent.amr, Vec::<String>::new());
+        assert!(!id_absent.asserts_strong_mfa());
+
+        // Non-array `amr` -> empty and fail closed.
+        for bad in
+            [serde_json::json!("mfa"), serde_json::json!(42), serde_json::json!(null), serde_json::json!({"a": "mfa"})]
+        {
+            let id_bad = extract(serde_json::json!({"sub": "u1", "amr": bad}));
+            assert_eq!(id_bad.amr, Vec::<String>::new());
+            assert!(!id_bad.asserts_strong_mfa());
+        }
+
+        // Malformed non-string & blank entries gracefully filtered.
+        let id_mixed_weak =
+            extract(serde_json::json!({"sub": "u1", "amr": [123, null, true, {"k": "v"}, "   ", "pwd"]}));
+        assert_eq!(id_mixed_weak.amr, vec!["pwd"]);
+        assert!(!id_mixed_weak.asserts_strong_mfa());
+
+        let id_mixed_strong = extract(serde_json::json!({"sub": "u1", "amr": [123, null, false, "  hwk  "]}));
+        assert_eq!(id_mixed_strong.amr, vec!["hwk"]);
+        assert!(id_mixed_strong.asserts_strong_mfa());
     }
 }

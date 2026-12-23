@@ -15,7 +15,7 @@ import {
   startEgovQrSession,
   type KzEgovQrInitResponse,
   type KzPrincipal,
-} from '../src/kzEds';
+} from '../src/kzEds.js';
 
 class MockWebSocket {
   static readonly CONNECTING = 0;

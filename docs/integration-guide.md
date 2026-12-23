@@ -14,17 +14,17 @@ purely at the application integration layer.
 - **Global / cross-platform build (`#![forbid(unsafe_code)]`, zero system C libraries / no OpenSSL):**
   ```toml
   [dependencies]
-  unbatch-auth = { version = "0.1", features = ["local", "oidc", "ldap", "totp", "cef", "axum", "postgres"] }
+  unbatch-auth = { version = "0.2", features = ["local", "oidc", "ldap", "totp", "cef", "axum", "postgres"] }
   ```
 - **Kazakhstan B2G / Enterprise build (adds NCALayer + eGov Mobile QR + OpenNCALayer/KalkanCrypt/NCANode):**
   ```toml
   [dependencies]
-  unbatch-auth = { version = "0.1", features = ["local", "oidc", "ldap", "totp", "cef", "kz", "axum", "postgres"] }
+  unbatch-auth = { version = "0.2", features = ["local", "oidc", "ldap", "totp", "cef", "kz", "axum", "postgres"] }
   ```
 - **Dev-dependencies for offline KZ EDS tests (`MockKzVerifier`):**
   ```toml
   [dev-dependencies]
-  unbatch-auth = { version = "0.1", features = ["kz", "test-utils"] }
+  unbatch-auth = { version = "0.2", features = ["kz", "test-utils"] }
   ```
   > Never enable `test-utils` in production builds; `MockKzVerifier` performs zero cryptographic verification.
 
