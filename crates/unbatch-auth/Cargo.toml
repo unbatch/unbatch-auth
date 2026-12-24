@@ -76,7 +76,7 @@ tokio-postgres-rustls = { version = "0.14", optional = true }
 ring = { version = "0.17", optional = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
 ciborium = { version = "0.2", optional = true }
-redb = { version = "2", optional = true }
+redb = { version = "5", optional = true }
 redis = { version = "1", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager"], optional = true }
 
 [dev-dependencies]
