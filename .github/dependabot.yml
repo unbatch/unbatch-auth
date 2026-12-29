@@ -5,6 +5,11 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # Breaking major upgrades are scheduled intentionally, not opened as ungrouped PRs every week.
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
     groups:
       rust-minor-patch:
         patterns:
@@ -29,3 +34,7 @@ updates:
       # Intentionally pinned to workspace MSRV (rust-version = "1.100");
       # dtolnay/rust-toolchain also pre-creates nonexistent future version tags.
       - dependency-name: "dtolnay/rust-toolchain"
+      # Breaking major upgrades are scheduled intentionally, not opened as ungrouped PRs every week.
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
