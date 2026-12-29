@@ -21,6 +21,7 @@ jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100
@@ -32,6 +33,7 @@ jobs:
   clippy:
     name: Clippy, Feature Matrix & Packaging
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100
@@ -66,6 +68,7 @@ jobs:
   deny:
     name: Cargo Deny (Licenses & Advisories)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Leak & IP hygiene check
@@ -114,13 +117,11 @@ jobs:
           - label: linux
             runs_on: ubuntu-latest
             check_doc: true
-          - label: macos
-            runs_on: macos-latest
-            check_doc: false
           - label: windows
             runs_on: windows-latest
             check_doc: false
     runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100
@@ -138,9 +139,28 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --locked --workspace --all-features --no-deps
 
+  test-workspace-macos:
+    name: Test Workspace (macos)
+    if: github.event_name != 'pull_request' || github.actor != 'dependabot[bot]'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+      - run: cargo test --locked --workspace --all-features
+      - run: cargo test --locked --workspace --doc --all-features
+      - run: cargo test --locked -p unbatch-auth --no-default-features --features "local,cef,axum"
+      - run: cargo test --locked -p unbatch-auth
+      - run: cargo check --locked -p unbatch-auth --example axum_server --all-features
+      - run: cargo run --locked -p unbatch-auth --example app_integration --all-features
+
   test-postgres:
     name: Test PostgreSQL Integration
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:16-alpine
@@ -168,6 +188,7 @@ jobs:
   test-ts-client:
     name: Test @unbatch/kz-eds TypeScript Client
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -184,6 +205,7 @@ jobs:
   miri:
     name: Miri (Kalkan Worker FFI Harness)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
