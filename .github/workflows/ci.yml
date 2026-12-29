@@ -142,7 +142,8 @@ jobs:
   test-workspace-macos:
     name: Test Workspace (macos)
     if: github.event_name != 'pull_request' || github.actor != 'dependabot[bot]'
-    runs-on: macos-latest
+    # Pin macos-15: macos-latest (macos-26-arm64) suffers 15m runner-acquisition cancellations.
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
