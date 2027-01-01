@@ -17,6 +17,13 @@ use crate::cache::SessionCache;
 use crate::crypto::now_unix_secs;
 use crate::error::AuthError;
 use crate::principal::{Principal, SessionRecord, UserRecord};
+#[cfg(feature = "webauthn")]
+use crate::providers::webauthn::{
+    CoseAlgorithm, CreateCredentialOutcome, DeleteCredentialOutcome, MAX_WEBAUTHN_CREDENTIALS_PER_USER_HARD,
+    WebAuthnCredentialRecord, WebAuthnCredentialStore, validate_webauthn_credential_record,
+};
+#[cfg(feature = "scim")]
+use crate::scim::{MAX_SCIM_GROUPS, ScimGroupRecord, ScimGroupStore, validate_scim_group_record};
 use crate::store::{ChallengeRecord, ChallengeStore, SessionStore, UserStore};
 use crate::tls::build_rustls_client_config;
 
@@ -29,8 +36,16 @@ pub const INIT_MIGRATION_SQL: &str = include_str!("../../migrations/0001_init_au
 pub const AUDIT_APPEND_ONLY_MIGRATION_SQL: &str =
     include_str!("../../migrations/0002_audit_append_only_and_indexes.sql");
 
+/// Additive SQL migration (`migrations/0003_scim_and_webauthn.sql`) embedded at compile time:
+/// creates `auth_scim_groups`, `auth_scim_group_members`, and `auth_webauthn_credentials`
+/// with case-insensitive group uniqueness, FK cascades, and `u32`-range `sign_count` constraints.
+pub const SCIM_AND_WEBAUTHN_MIGRATION_SQL: &str = include_str!("../../migrations/0003_scim_and_webauthn.sql");
+
 /// Advisory transaction lock key serializing concurrent replica `run_migrations()` calls.
 const MIGRATION_ADVISORY_LOCK_KEY: i64 = 78_945_612_301;
+/// Advisory transaction lock key serializing `MAX_SCIM_GROUPS` capacity checks in `PgAuthStore::create_group`.
+#[cfg(feature = "scim")]
+const SCIM_GROUPS_CAP_LOCK_KEY: i64 = 78_945_612_302;
 
 /// PostgreSQL implementation of [`UserStore`], [`SessionStore`], [`ChallengeStore`],
 /// and durable append-only [`AuditSink`].
@@ -169,9 +184,9 @@ impl PgAuthStore {
         Self { pool }
     }
 
-    /// Applies the embedded schema migrations (`0001_init_auth.sql` and
-    /// `0002_audit_append_only_and_indexes.sql`) idempotently inside a transaction serialized with
-    /// `pg_advisory_xact_lock` (safe for concurrent replica startups).
+    /// Applies the embedded schema migrations (`0001_init_auth.sql`,
+    /// `0002_audit_append_only_and_indexes.sql`, and `0003_scim_and_webauthn.sql`) idempotently
+    /// inside a transaction serialized with `pg_advisory_xact_lock` (safe for concurrent replica startups).
     ///
     /// # Errors
     /// Returns [`AuthError::Storage`] if acquiring a connection or executing a migration fails.
@@ -179,7 +194,7 @@ impl PgAuthStore {
         let mut client = self.pool.get().await.map_err(|e| AuthError::storage_with_source("pg pool error", e))?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
         tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_ADVISORY_LOCK_KEY]).await.map_err(map_pg_err)?;
-        for sql in [INIT_MIGRATION_SQL, AUDIT_APPEND_ONLY_MIGRATION_SQL] {
+        for sql in [INIT_MIGRATION_SQL, AUDIT_APPEND_ONLY_MIGRATION_SQL, SCIM_AND_WEBAUTHN_MIGRATION_SQL] {
             tx.batch_execute(sql).await.map_err(|e| AuthError::storage_with_source("pg migration failed", e))?;
         }
         tx.commit().await.map_err(map_pg_err)?;
@@ -1232,6 +1247,35 @@ impl ChallengeStore for PgAuthStore {
         Ok(())
     }
 
+    async fn put_challenge_if_absent(
+        &self,
+        id: &str,
+        kind: &str,
+        status: &str,
+        payload: Value,
+        expires_at: i64,
+    ) -> Result<bool, AuthError> {
+        let client = self.client().await?;
+        let now = now_unix_secs();
+        let row = client
+            .query_opt(
+                "INSERT INTO auth_challenges (id, kind, status, attempts, payload_json, expires_at)
+                 VALUES ($1, $2, $3, 0, $4, $5)
+                 ON CONFLICT (id) DO UPDATE
+                     SET kind = EXCLUDED.kind,
+                         status = EXCLUDED.status,
+                         attempts = 0,
+                         payload_json = EXCLUDED.payload_json,
+                         expires_at = EXCLUDED.expires_at
+                     WHERE auth_challenges.expires_at <= $6
+                 RETURNING id",
+                &[&id, &kind, &status, &payload, &expires_at, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(row.is_some())
+    }
+
     async fn get_challenge(&self, id: &str, kind: &str) -> Result<Option<ChallengeRecord>, AuthError> {
         let client = self.client().await?;
         let now = now_unix_secs();
@@ -1489,6 +1533,390 @@ impl ApiTokenStore for PgAuthStore {
     }
 }
 
+#[cfg(feature = "scim")]
+const SCIM_GROUP_SELECT_SQL: &str = "SELECT g.id, g.display_name, g.external_id, g.created_at, g.updated_at, \
+    COALESCE(\
+        (SELECT array_agg(m.user_id ORDER BY m.user_id) \
+         FROM auth_scim_group_members m \
+         WHERE m.group_id = g.id), \
+        ARRAY[]::text[]\
+    ) AS member_user_ids \
+    FROM auth_scim_groups g";
+
+#[cfg(feature = "scim")]
+fn row_to_scim_group(row: &Row) -> Result<ScimGroupRecord, AuthError> {
+    let members_vec: Vec<String> = row.try_get("member_user_ids").map_err(map_pg_err)?;
+    let mut rec = ScimGroupRecord::new(
+        row.try_get::<_, String>("id").map_err(map_pg_err)?,
+        row.try_get::<_, String>("display_name").map_err(map_pg_err)?,
+        row.try_get::<_, i64>("created_at").map_err(map_pg_err)?,
+    );
+    rec.external_id = row.try_get("external_id").map_err(map_pg_err)?;
+    rec.member_user_ids = members_vec.into_iter().collect();
+    rec.updated_at = row.try_get("updated_at").map_err(map_pg_err)?;
+    Ok(rec)
+}
+
+#[cfg(feature = "scim")]
+fn map_pg_scim_group_err(err: tokio_postgres::Error, display_name: &str) -> AuthError {
+    if err.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
+        && err
+            .as_db_error()
+            .and_then(tokio_postgres::error::DbError::constraint)
+            .is_some_and(|c| c == "idx_auth_scim_groups_display_name_lower")
+    {
+        return AuthError::storage(format!("scim group displayName already exists: {display_name}"));
+    }
+    map_pg_err(err)
+}
+
+#[cfg(feature = "scim")]
+#[async_trait]
+impl ScimGroupStore for PgAuthStore {
+    async fn create_group(&self, group: ScimGroupRecord) -> Result<(), AuthError> {
+        validate_scim_group_record(&group)?;
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        // Serialize concurrent group creations so MAX_SCIM_GROUPS cannot be bypassed by racing txs.
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&SCIM_GROUPS_CAP_LOCK_KEY]).await.map_err(map_pg_err)?;
+        let count_row = tx.query_one("SELECT COUNT(*) FROM auth_scim_groups", &[]).await.map_err(map_pg_err)?;
+        let existing_count: i64 = count_row.try_get(0).map_err(map_pg_err)?;
+        let cap_i64 = i64::try_from(MAX_SCIM_GROUPS).unwrap_or(50_000);
+        if existing_count >= cap_i64 {
+            tx.rollback().await.map_err(map_pg_err)?;
+            return Err(AuthError::storage("maximum SCIM groups limit exceeded"));
+        }
+        tx.execute(
+            "INSERT INTO auth_scim_groups (id, display_name, external_id, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5)",
+            &[&group.id, &group.display_name, &group.external_id, &group.created_at, &group.updated_at],
+        )
+        .await
+        .map_err(|e| map_pg_scim_group_err(e, &group.display_name))?;
+        if !group.member_user_ids.is_empty() {
+            let member_ids: Vec<String> = group.member_user_ids.into_iter().collect();
+            tx.execute(
+                "INSERT INTO auth_scim_group_members (group_id, user_id)
+                 SELECT $1, u FROM unnest($2::text[]) AS u
+                 ON CONFLICT DO NOTHING",
+                &[&group.id, &member_ids],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        }
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    async fn find_group_by_id(&self, id: &str) -> Result<Option<ScimGroupRecord>, AuthError> {
+        let client = self.client().await?;
+        let query = format!("{SCIM_GROUP_SELECT_SQL} WHERE g.id = $1");
+        let row = client.query_opt(&query, &[&id]).await.map_err(map_pg_err)?;
+        row.as_ref().map(row_to_scim_group).transpose()
+    }
+
+    async fn find_group_by_name(&self, display_name: &str) -> Result<Option<ScimGroupRecord>, AuthError> {
+        let client = self.client().await?;
+        let query = format!("{SCIM_GROUP_SELECT_SQL} WHERE LOWER(g.display_name) = LOWER($1)");
+        let row = client.query_opt(&query, &[&display_name]).await.map_err(map_pg_err)?;
+        row.as_ref().map(row_to_scim_group).transpose()
+    }
+
+    async fn list_groups(&self, offset: usize, limit: usize) -> Result<(Vec<ScimGroupRecord>, usize), AuthError> {
+        let mut client = self.client().await?;
+        let tx = client.build_transaction().read_only(true).start().await.map_err(map_pg_err)?;
+        let total_row = tx.query_one("SELECT COUNT(*) FROM auth_scim_groups", &[]).await.map_err(map_pg_err)?;
+        let total_i64: i64 = total_row.try_get(0).map_err(map_pg_err)?;
+        let total = usize::try_from(total_i64.max(0)).unwrap_or(usize::MAX);
+        if limit == 0 {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok((Vec::new(), total));
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+        let query = format!("{SCIM_GROUP_SELECT_SQL} ORDER BY g.created_at ASC, g.id ASC LIMIT $1 OFFSET $2");
+        let rows = tx.query(&query, &[&limit_i64, &offset_i64]).await.map_err(map_pg_err)?;
+        tx.commit().await.map_err(map_pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(row_to_scim_group(row)?);
+        }
+        Ok((out, total))
+    }
+
+    async fn update_group(&self, group: ScimGroupRecord) -> Result<(), AuthError> {
+        validate_scim_group_record(&group)?;
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        let rows = tx
+            .execute(
+                "UPDATE auth_scim_groups
+                 SET display_name = $2, external_id = $3, updated_at = $4
+                 WHERE id = $1",
+                &[&group.id, &group.display_name, &group.external_id, &group.updated_at],
+            )
+            .await
+            .map_err(|e| map_pg_scim_group_err(e, &group.display_name))?;
+        if rows == 0 {
+            tx.rollback().await.map_err(map_pg_err)?;
+            return Err(AuthError::storage(format!("scim group not found: {}", group.id)));
+        }
+        tx.execute("DELETE FROM auth_scim_group_members WHERE group_id = $1", &[&group.id])
+            .await
+            .map_err(map_pg_err)?;
+        if !group.member_user_ids.is_empty() {
+            let member_ids: Vec<String> = group.member_user_ids.into_iter().collect();
+            tx.execute(
+                "INSERT INTO auth_scim_group_members (group_id, user_id)
+                 SELECT $1, u FROM unnest($2::text[]) AS u
+                 ON CONFLICT DO NOTHING",
+                &[&group.id, &member_ids],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        }
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    async fn delete_group(&self, id: &str) -> Result<bool, AuthError> {
+        let client = self.client().await?;
+        let deleted = client.execute("DELETE FROM auth_scim_groups WHERE id = $1", &[&id]).await.map_err(map_pg_err)?;
+        Ok(deleted > 0)
+    }
+}
+
+#[cfg(feature = "webauthn")]
+fn row_to_webauthn_credential(row: &Row) -> Result<WebAuthnCredentialRecord, AuthError> {
+    let alg_i32: i32 = row.try_get("algorithm_cose_id").map_err(map_pg_err)?;
+    let algorithm = CoseAlgorithm::from_cose_id(i64::from(alg_i32))
+        .ok_or_else(|| AuthError::storage(format!("corrupt webauthn algorithm_cose_id: {alg_i32}")))?;
+    let sign_count_i64: i64 = row.try_get("sign_count").map_err(map_pg_err)?;
+    let sign_count = u32::try_from(sign_count_i64)
+        .map_err(|_| AuthError::storage(format!("corrupt webauthn sign_count out of u32 range: {sign_count_i64}")))?;
+    let transports_val: Value = row.try_get("transports_json").map_err(map_pg_err)?;
+    let transports: Vec<String> =
+        serde_json::from_value(transports_val).map_err(|e| map_json_err("corrupt transports_json", e))?;
+    Ok(WebAuthnCredentialRecord::new(
+        row.try_get::<_, String>("credential_id").map_err(map_pg_err)?,
+        row.try_get::<_, String>("user_id").map_err(map_pg_err)?,
+        row.try_get("label").map_err(map_pg_err)?,
+        row.try_get("cose_public_key").map_err(map_pg_err)?,
+        algorithm,
+        sign_count,
+        row.try_get("backup_eligible").map_err(map_pg_err)?,
+        row.try_get("backup_state").map_err(map_pg_err)?,
+        transports,
+        row.try_get("created_at").map_err(map_pg_err)?,
+        row.try_get("last_used_at").map_err(map_pg_err)?,
+    ))
+}
+
+#[cfg(feature = "webauthn")]
+#[async_trait]
+impl WebAuthnCredentialStore for PgAuthStore {
+    async fn create_credential(&self, cred: WebAuthnCredentialRecord) -> Result<(), AuthError> {
+        match self.create_credential_bounded(cred, MAX_WEBAUTHN_CREDENTIALS_PER_USER_HARD).await? {
+            CreateCredentialOutcome::Created => Ok(()),
+            CreateCredentialOutcome::AlreadyExists => {
+                Err(AuthError::storage("webauthn credential_id already registered"))
+            }
+            CreateCredentialOutcome::QuotaExceeded => {
+                Err(AuthError::storage("maximum WebAuthn credentials per user exceeded"))
+            }
+        }
+    }
+
+    async fn create_credential_bounded(
+        &self,
+        cred: WebAuthnCredentialRecord,
+        max_per_user: usize,
+    ) -> Result<CreateCredentialOutcome, AuthError> {
+        validate_webauthn_credential_record(&cred)?;
+        let alg_i32 = i32::try_from(cred.algorithm.cose_id())
+            .map_err(|_| AuthError::storage("webauthn algorithm_cose_id overflow"))?;
+        let sign_count_i64 = i64::from(cred.sign_count);
+        let transports_json =
+            serde_json::to_value(&cred.transports).map_err(|e| map_json_err("serialize transports", e))?;
+        let effective_cap = max_per_user.min(MAX_WEBAUTHN_CREDENTIALS_PER_USER_HARD);
+        let cap_i64 = i64::try_from(effective_cap).unwrap_or(1_000);
+
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        // Serialize per-user registration quota checks on the owning user row.
+        let user_exists = tx
+            .query_opt("SELECT 1 FROM auth_users WHERE id = $1 FOR UPDATE", &[&cred.user_id])
+            .await
+            .map_err(map_pg_err)?;
+        if user_exists.is_none() {
+            tx.rollback().await.map_err(map_pg_err)?;
+            return Err(AuthError::storage(format!("user not found: {}", cred.user_id)));
+        }
+        let dup_exists = tx
+            .query_opt("SELECT 1 FROM auth_webauthn_credentials WHERE credential_id = $1", &[&cred.credential_id_b64])
+            .await
+            .map_err(map_pg_err)?;
+        if dup_exists.is_some() {
+            tx.rollback().await.map_err(map_pg_err)?;
+            return Ok(CreateCredentialOutcome::AlreadyExists);
+        }
+        let count_row = tx
+            .query_one("SELECT COUNT(*) FROM auth_webauthn_credentials WHERE user_id = $1", &[&cred.user_id])
+            .await
+            .map_err(map_pg_err)?;
+        let existing_count: i64 = count_row.try_get(0).map_err(map_pg_err)?;
+        if existing_count >= cap_i64 {
+            tx.rollback().await.map_err(map_pg_err)?;
+            return Ok(CreateCredentialOutcome::QuotaExceeded);
+        }
+
+        let inserted = tx
+            .query_opt(
+                "INSERT INTO auth_webauthn_credentials (
+                    credential_id, user_id, label, cose_public_key, algorithm_cose_id,
+                    sign_count, backup_eligible, backup_state, transports_json, created_at, last_used_at
+                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+                 ON CONFLICT (credential_id) DO NOTHING
+                 RETURNING credential_id",
+                &[
+                    &cred.credential_id_b64,
+                    &cred.user_id,
+                    &cred.label,
+                    &cred.cose_public_key_cbor,
+                    &alg_i32,
+                    &sign_count_i64,
+                    &cred.backup_eligible,
+                    &cred.backup_state,
+                    &transports_json,
+                    &cred.created_at,
+                    &cred.last_used_at,
+                ],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        tx.commit().await.map_err(map_pg_err)?;
+        if inserted.is_some() {
+            Ok(CreateCredentialOutcome::Created)
+        } else {
+            Ok(CreateCredentialOutcome::AlreadyExists)
+        }
+    }
+
+    async fn find_by_credential_id(
+        &self,
+        credential_id_b64: &str,
+    ) -> Result<Option<WebAuthnCredentialRecord>, AuthError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT credential_id, user_id, label, cose_public_key, algorithm_cose_id,
+                        sign_count, backup_eligible, backup_state, transports_json, created_at, last_used_at
+                 FROM auth_webauthn_credentials
+                 WHERE credential_id = $1",
+                &[&credential_id_b64],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(row_to_webauthn_credential).transpose()
+    }
+
+    async fn list_for_user(&self, user_id: &str) -> Result<Vec<WebAuthnCredentialRecord>, AuthError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT credential_id, user_id, label, cose_public_key, algorithm_cose_id,
+                        sign_count, backup_eligible, backup_state, transports_json, created_at, last_used_at
+                 FROM auth_webauthn_credentials
+                 WHERE user_id = $1
+                 ORDER BY created_at ASC, credential_id ASC",
+                &[&user_id],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_webauthn_credential).collect()
+    }
+
+    async fn update_sign_count(
+        &self,
+        credential_id_b64: &str,
+        new_sign_count: u32,
+        backup_state: bool,
+        last_used_at: i64,
+    ) -> Result<bool, AuthError> {
+        let client = self.client().await?;
+        let new_count_i64 = i64::from(new_sign_count);
+        let rows = client
+            .execute(
+                "UPDATE auth_webauthn_credentials
+                 SET sign_count = $2,
+                     backup_state = $3,
+                     last_used_at = $4
+                 WHERE credential_id = $1
+                   AND (($2 = 0 AND sign_count = 0) OR $2 > sign_count)",
+                &[&credential_id_b64, &new_count_i64, &backup_state, &last_used_at],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(rows == 1)
+    }
+
+    async fn delete_credential(&self, user_id: &str, credential_id_b64: &str) -> Result<bool, AuthError> {
+        Ok(matches!(
+            self.delete_credential_if_above_min(user_id, credential_id_b64, 0).await?,
+            DeleteCredentialOutcome::Deleted
+        ))
+    }
+
+    async fn delete_credential_if_above_min(
+        &self,
+        user_id: &str,
+        credential_id_b64: &str,
+        min_remaining: usize,
+    ) -> Result<DeleteCredentialOutcome, AuthError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        // Serialize concurrent DELETEs for the same user to eliminate last-factor lockout races.
+        let user_row =
+            tx.query_opt("SELECT 1 FROM auth_users WHERE id = $1 FOR UPDATE", &[&user_id]).await.map_err(map_pg_err)?;
+        if user_row.is_none() {
+            tx.rollback().await.map_err(map_pg_err)?;
+            return Ok(DeleteCredentialOutcome::NotFound);
+        }
+        let owned = tx
+            .query_opt(
+                "SELECT 1 FROM auth_webauthn_credentials WHERE credential_id = $1 AND user_id = $2",
+                &[&credential_id_b64, &user_id],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        if owned.is_none() {
+            tx.rollback().await.map_err(map_pg_err)?;
+            return Ok(DeleteCredentialOutcome::NotFound);
+        }
+        if min_remaining > 0 {
+            let count_row = tx
+                .query_one("SELECT COUNT(*) FROM auth_webauthn_credentials WHERE user_id = $1", &[&user_id])
+                .await
+                .map_err(map_pg_err)?;
+            let count: i64 = count_row.try_get(0).map_err(map_pg_err)?;
+            let min_i64 = i64::try_from(min_remaining).unwrap_or(i64::MAX);
+            if count <= min_i64 {
+                tx.rollback().await.map_err(map_pg_err)?;
+                return Ok(DeleteCredentialOutcome::BelowMinimum);
+            }
+        }
+        let rows = tx
+            .execute(
+                "DELETE FROM auth_webauthn_credentials WHERE credential_id = $1 AND user_id = $2",
+                &[&credential_id_b64, &user_id],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        tx.commit().await.map_err(map_pg_err)?;
+        if rows == 1 { Ok(DeleteCredentialOutcome::Deleted) } else { Ok(DeleteCredentialOutcome::NotFound) }
+    }
+}
+
 #[async_trait]
 impl AuditSink for PgAuthStore {
     async fn emit(&self, event: AuditEvent) -> Result<(), AuthError> {
@@ -1589,5 +2017,77 @@ mod tests {
 
         apply_cache_invalidation(&cache, "u:u2");
         assert!(cache.is_empty());
+    }
+
+    #[cfg(feature = "scim")]
+    #[tokio::test]
+    async fn pg_scim_group_store_rejects_invalid_and_oversized_records_before_network() {
+        use crate::scim::MAX_SCIM_GROUP_MEMBERS;
+
+        let store = PgAuthStore::connect("postgres://user:pass@127.0.0.1:1/db", false, None, 1).unwrap();
+
+        let empty_id = ScimGroupRecord::new("", "Analysts", 1_700_000_000);
+        assert!(matches!(store.create_group(empty_id).await, Err(AuthError::Storage { .. })));
+
+        let empty_name = ScimGroupRecord::new("g-1", "   ", 1_700_000_000);
+        assert!(matches!(store.create_group(empty_name).await, Err(AuthError::Storage { .. })));
+
+        let mut too_many = ScimGroupRecord::new("g-big", "TooMany", 1_700_000_000);
+        for i in 0..=MAX_SCIM_GROUP_MEMBERS {
+            too_many.member_user_ids.insert(format!("u-{i}"));
+        }
+        assert!(matches!(store.create_group(too_many.clone()).await, Err(AuthError::Storage { .. })));
+        assert!(matches!(store.update_group(too_many).await, Err(AuthError::Storage { .. })));
+    }
+
+    #[cfg(feature = "webauthn")]
+    #[tokio::test]
+    async fn pg_webauthn_store_rejects_invalid_and_oversized_records_before_network() {
+        let store = PgAuthStore::connect("postgres://user:pass@127.0.0.1:1/db", false, None, 1).unwrap();
+
+        let empty_cid = WebAuthnCredentialRecord::new(
+            "",
+            "u-1",
+            None,
+            vec![1, 2, 3],
+            CoseAlgorithm::Es256,
+            0,
+            false,
+            false,
+            vec![],
+            1_700_000_000,
+            None,
+        );
+        assert!(matches!(store.create_credential(empty_cid).await, Err(AuthError::Storage { .. })));
+
+        let empty_key = WebAuthnCredentialRecord::new(
+            "cred-1",
+            "u-1",
+            None,
+            vec![],
+            CoseAlgorithm::Es256,
+            0,
+            false,
+            false,
+            vec![],
+            1_700_000_000,
+            None,
+        );
+        assert!(matches!(store.create_credential(empty_key).await, Err(AuthError::Storage { .. })));
+
+        let oversized_key = WebAuthnCredentialRecord::new(
+            "cred-2",
+            "u-1",
+            None,
+            vec![0xAB; 70_000],
+            CoseAlgorithm::Es256,
+            0,
+            false,
+            false,
+            vec![],
+            1_700_000_000,
+            None,
+        );
+        assert!(matches!(store.create_credential(oversized_key).await, Err(AuthError::Storage { .. })));
     }
 }

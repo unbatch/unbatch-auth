@@ -28,10 +28,18 @@ pub const MIN_CHALLENGE_TTL_SECS: i64 = 30;
 pub const MAX_CHALLENGE_TTL_SECS: i64 = 1_800;
 /// Default maximum number of credentials allowed per user.
 pub const DEFAULT_MAX_CREDENTIALS_PER_USER: usize = 20;
+/// Store-level hard anti-`DoS` cap on credentials persisted per user (matches [`WebAuthnConfig::validate`]).
+pub const MAX_WEBAUTHN_CREDENTIALS_PER_USER_HARD: usize = 1_000;
 /// Maximum permitted decoded binary/JSON payload size (64 KiB) to prevent `DoS` allocations.
 pub const MAX_PAYLOAD_BYTES: usize = 65_536;
 /// Maximum permitted WebAuthn credential ID length in bytes per W3C WebAuthn spec.
 pub const MAX_CREDENTIAL_ID_BYTES: usize = 1_023;
+/// Maximum canonical base64url encoded credential ID length (`ceil(1023 * 4 / 3) = 1364`, rounded safely to `1400`).
+pub const MAX_CREDENTIAL_ID_B64_LEN: usize = 1_400;
+/// `ChallengeStore` kind for single-use WebAuthn registration ceremonies.
+pub const WEBAUTHN_REG_CHALLENGE_KIND: &str = "webauthn_registration";
+/// `ChallengeStore` kind for single-use WebAuthn authentication ceremonies.
+pub const WEBAUTHN_AUTH_CHALLENGE_KIND: &str = "webauthn_authentication";
 
 const MAX_BASE64_INPUT_LEN: usize = 90_000;
 const MIN_AUTH_DATA_LEN: usize = 37;
@@ -400,6 +408,119 @@ impl WebAuthnCredentialRecord {
     pub fn cose_public_key_b64(&self) -> String {
         URL_SAFE_NO_PAD.encode(&self.cose_public_key_cbor)
     }
+
+    /// Converts this persisted record into a safe public metadata projection suitable for HTTP APIs.
+    #[must_use]
+    pub fn to_summary(&self) -> WebAuthnCredentialSummary {
+        WebAuthnCredentialSummary {
+            credential_id: self.credential_id_b64.clone(),
+            label: self.label.clone(),
+            algorithm: self.algorithm,
+            backup_eligible: self.backup_eligible,
+            backup_state: self.backup_state,
+            transports: self.transports.clone(),
+            created_at: self.created_at,
+            last_used_at: self.last_used_at,
+        }
+    }
+}
+
+/// Safe public projection of a registered WebAuthn credential returned by list/registration APIs.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebAuthnCredentialSummary {
+    pub credential_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub algorithm: CoseAlgorithm,
+    pub backup_eligible: bool,
+    pub backup_state: bool,
+    #[serde(default)]
+    pub transports: Vec<String>,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
+}
+
+/// Response returned when starting a WebAuthn credential registration ceremony (`POST /webauthn/register/begin`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebAuthnRegistrationStartResponse {
+    pub challenge_id: String,
+    pub options: PublicKeyCredentialCreationOptions,
+}
+
+/// Response returned when starting a WebAuthn authentication ceremony (`POST /webauthn/authenticate/begin`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebAuthnAuthenticationStartResponse {
+    pub challenge_id: String,
+    pub options: PublicKeyCredentialRequestOptions,
+}
+
+/// Validates and canonicalizes a base64url-encoded WebAuthn credential ID to unpadded base64url.
+///
+/// # Errors
+/// Returns [`AuthError::InvalidCredentials`] if `raw` is empty, oversized, or not valid base64url.
+pub fn canonicalize_credential_id_b64(raw: &str) -> Result<String, AuthError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_CREDENTIAL_ID_B64_LEN {
+        return Err(AuthError::InvalidCredentials);
+    }
+    let bytes = decode_base64url(trimmed, MAX_CREDENTIAL_ID_BYTES)?;
+    if bytes.is_empty() {
+        return Err(AuthError::InvalidCredentials);
+    }
+    Ok(URL_SAFE_NO_PAD.encode(&bytes))
+}
+
+/// Validates field bounds and anti-`DoS` invariants on a [`WebAuthnCredentialRecord`] before persistence.
+pub(crate) fn validate_webauthn_credential_record(cred: &WebAuthnCredentialRecord) -> Result<(), AuthError> {
+    if cred.credential_id_b64.is_empty()
+        || cred.credential_id_b64.len() > MAX_CREDENTIAL_ID_B64_LEN
+        || cred.credential_id_b64.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(AuthError::storage("webauthn credential_id_b64 must be a bounded non-empty base64url string"));
+    }
+    if cred.user_id.trim().is_empty() || cred.user_id.len() > 128 || cred.user_id.chars().any(char::is_control) {
+        return Err(AuthError::storage("webauthn user_id must be 1..=128 printable bytes"));
+    }
+    if cred.cose_public_key_cbor.is_empty() || cred.cose_public_key_cbor.len() > MAX_PAYLOAD_BYTES {
+        return Err(AuthError::storage("webauthn cose_public_key_cbor must be 1..=65536 bytes"));
+    }
+    if let Some(label) = &cred.label
+        && (label.len() > MAX_LABEL_LEN || label.chars().any(char::is_control))
+    {
+        return Err(AuthError::storage("webauthn label exceeds length limit or contains control characters"));
+    }
+    if cred.transports.len() > MAX_TRANSPORTS {
+        return Err(AuthError::storage("webauthn transports exceeds maximum count"));
+    }
+    Ok(())
+}
+
+/// Outcome of an atomic bounded WebAuthn credential insertion via
+/// [`WebAuthnCredentialStore::create_credential_bounded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateCredentialOutcome {
+    /// Credential was newly persisted within the configured per-user quota.
+    Created,
+    /// Another credential with the same `credential_id_b64` already exists globally.
+    AlreadyExists,
+    /// The owning user already holds at least the configured maximum number of credentials.
+    QuotaExceeded,
+}
+
+/// Outcome of an atomic guarded WebAuthn credential deletion via
+/// [`WebAuthnCredentialStore::delete_credential_if_above_min`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteCredentialOutcome {
+    /// Credential was owned by `user_id` and deleted while keeping at least `min_remaining` keys.
+    Deleted,
+    /// Credential did not exist or belonged to a different user.
+    NotFound,
+    /// Deleting the credential would violate `min_remaining` (last-factor lockout protection).
+    BelowMinimum,
 }
 
 /// Persistent credential store abstraction for WebAuthn / Passkey credentials.
@@ -410,6 +531,20 @@ pub trait WebAuthnCredentialStore: Send + Sync {
     /// **Security invariant:** Implementations MUST enforce global uniqueness of
     /// `credential_id_b64` across all users and reject duplicate registrations.
     async fn create_credential(&self, cred: WebAuthnCredentialRecord) -> Result<(), AuthError>;
+
+    /// Atomically checks global `credential_id_b64` uniqueness AND the per-user quota
+    /// (`max_per_user`, further bounded by [`MAX_WEBAUTHN_CREDENTIALS_PER_USER_HARD`]) before
+    /// persisting `cred` within a single transaction or write lock.
+    ///
+    /// The default implementation fails closed so custom stores cannot silently suffer from
+    /// check-then-insert TOCTOU races.
+    async fn create_credential_bounded(
+        &self,
+        _cred: WebAuthnCredentialRecord,
+        _max_per_user: usize,
+    ) -> Result<CreateCredentialOutcome, AuthError> {
+        Err(AuthError::storage("WebAuthnCredentialStore::create_credential_bounded is not implemented by this store"))
+    }
 
     /// Looks up a credential by its canonical base64url credential ID.
     async fn find_by_credential_id(
@@ -436,6 +571,22 @@ pub trait WebAuthnCredentialStore: Send + Sync {
     /// Deletes a credential owned by `user_id`, returning `Ok(true)` if removed.
     /// Must never delete a credential owned by a different user.
     async fn delete_credential(&self, user_id: &str, credential_id_b64: &str) -> Result<bool, AuthError>;
+
+    /// Atomically verifies ownership AND ensures the user will retain at least `min_remaining`
+    /// credentials after deletion within a single transaction or write lock.
+    ///
+    /// The default implementation fails closed so concurrent `DELETE` requests cannot bypass
+    /// last-factor lockout protection.
+    async fn delete_credential_if_above_min(
+        &self,
+        _user_id: &str,
+        _credential_id_b64: &str,
+        _min_remaining: usize,
+    ) -> Result<DeleteCredentialOutcome, AuthError> {
+        Err(AuthError::storage(
+            "WebAuthnCredentialStore::delete_credential_if_above_min is not implemented by this store",
+        ))
+    }
 }
 
 /// Thread-safe in-memory [`WebAuthnCredentialStore`] backed by `RwLock<HashMap<..>>`.
@@ -461,15 +612,34 @@ impl MemoryWebAuthnStore {
 #[async_trait]
 impl WebAuthnCredentialStore for MemoryWebAuthnStore {
     async fn create_credential(&self, cred: WebAuthnCredentialRecord) -> Result<(), AuthError> {
-        if cred.credential_id_b64.is_empty() || cred.user_id.is_empty() {
-            return Err(AuthError::storage("webauthn credential_id_b64 and user_id must be non-empty"));
+        match self.create_credential_bounded(cred, MAX_WEBAUTHN_CREDENTIALS_PER_USER_HARD).await? {
+            CreateCredentialOutcome::Created => Ok(()),
+            CreateCredentialOutcome::AlreadyExists => {
+                Err(AuthError::storage("webauthn credential_id already registered"))
+            }
+            CreateCredentialOutcome::QuotaExceeded => {
+                Err(AuthError::storage("maximum WebAuthn credentials per user exceeded"))
+            }
         }
+    }
+
+    async fn create_credential_bounded(
+        &self,
+        cred: WebAuthnCredentialRecord,
+        max_per_user: usize,
+    ) -> Result<CreateCredentialOutcome, AuthError> {
+        validate_webauthn_credential_record(&cred)?;
+        let cap = max_per_user.min(MAX_WEBAUTHN_CREDENTIALS_PER_USER_HARD);
         let mut guard = self.credentials.write().map_err(|_| AuthError::storage("webauthn store lock poisoned"))?;
         if guard.contains_key(&cred.credential_id_b64) {
-            return Err(AuthError::storage("webauthn credential_id already registered"));
+            return Ok(CreateCredentialOutcome::AlreadyExists);
+        }
+        let user_count = guard.values().filter(|c| c.user_id == cred.user_id).count();
+        if user_count >= cap {
+            return Ok(CreateCredentialOutcome::QuotaExceeded);
         }
         guard.insert(cred.credential_id_b64.clone(), cred);
-        Ok(())
+        Ok(CreateCredentialOutcome::Created)
     }
 
     async fn find_by_credential_id(
@@ -509,12 +679,30 @@ impl WebAuthnCredentialStore for MemoryWebAuthnStore {
     }
 
     async fn delete_credential(&self, user_id: &str, credential_id_b64: &str) -> Result<bool, AuthError> {
+        Ok(matches!(
+            self.delete_credential_if_above_min(user_id, credential_id_b64, 0).await?,
+            DeleteCredentialOutcome::Deleted
+        ))
+    }
+
+    async fn delete_credential_if_above_min(
+        &self,
+        user_id: &str,
+        credential_id_b64: &str,
+        min_remaining: usize,
+    ) -> Result<DeleteCredentialOutcome, AuthError> {
         let mut guard = self.credentials.write().map_err(|_| AuthError::storage("webauthn store lock poisoned"))?;
-        if guard.get(credential_id_b64).is_some_and(|c| c.user_id == user_id) {
-            guard.remove(credential_id_b64);
-            return Ok(true);
+        if guard.get(credential_id_b64).is_none_or(|c| c.user_id != user_id) {
+            return Ok(DeleteCredentialOutcome::NotFound);
         }
-        Ok(false)
+        if min_remaining > 0 {
+            let owned_count = guard.values().filter(|c| c.user_id == user_id).count();
+            if owned_count <= min_remaining {
+                return Ok(DeleteCredentialOutcome::BelowMinimum);
+            }
+        }
+        guard.remove(credential_id_b64);
+        Ok(DeleteCredentialOutcome::Deleted)
     }
 }
 

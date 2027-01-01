@@ -139,6 +139,16 @@ impl MasterKey {
         Ok(hex::encode(mac.finalize().into_bytes()))
     }
 
+    /// Computes a domain-separated keyed HMAC-SHA256 digest encoded as base64url (no padding).
+    #[cfg(feature = "webauthn")]
+    pub(crate) fn hmac_sha256_b64url(&self, domain_info: &[u8], data: &[u8]) -> Result<String, AuthError> {
+        let subkey = self.derive_subkey(domain_info)?;
+        let mut mac =
+            <HmacSha256 as KeyInit>::new_from_slice(&*subkey).map_err(|_| AuthError::config("invalid HMAC subkey"))?;
+        mac.update(data);
+        Ok(URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+    }
+
     /// Encrypts `plaintext` using XChaCha20-Poly1305 with a derived subkey and AAD.
     ///
     /// Output format: `base64(nonce_24 || ciphertext_and_tag)`.

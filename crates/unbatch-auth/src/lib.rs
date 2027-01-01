@@ -103,12 +103,14 @@ pub use crate::providers::OidcProviderResolver;
 pub use crate::providers::local::{BootstrapAdminConfig, PasswordPolicy};
 #[cfg(feature = "saml")]
 pub use crate::providers::saml::{
-    SamlAuthnRequest, SamlBinding, SamlProvider, SamlProviderConfig, SamlProviderResolver, SamlVerifiedIdentity,
+    MAX_SAML_ASSERTION_LIFETIME_SECS, SamlAuthnRequest, SamlBinding, SamlProvider, SamlProviderConfig,
+    SamlProviderResolver, SamlStartResult, SamlVerifiedIdentity,
 };
 #[cfg(feature = "webauthn")]
 pub use crate::providers::webauthn::{
-    AssertionOutcome, CoseAlgorithm, MemoryWebAuthnStore, VerifiedAssertion, WebAuthnConfig, WebAuthnCredentialRecord,
-    WebAuthnCredentialStore, WebAuthnProvider,
+    AssertionOutcome, CoseAlgorithm, CreateCredentialOutcome, DeleteCredentialOutcome, MemoryWebAuthnStore,
+    VerifiedAssertion, WebAuthnAuthenticationStartResponse, WebAuthnConfig, WebAuthnCredentialRecord,
+    WebAuthnCredentialStore, WebAuthnCredentialSummary, WebAuthnProvider, WebAuthnRegistrationStartResponse,
 };
 pub use crate::rate_limit::{RateLimitConfig, RateLimiter};
 #[cfg(feature = "redb")]
@@ -132,7 +134,7 @@ pub use crate::providers::kz::kalkan_ipc::{KalkanSignedOutput, KalkanWorkerHealt
 const MFA_CHALLENGE_KIND: &str = "mfa_totp_pending";
 #[cfg(feature = "totp")]
 const TOTP_ENROLL_CHALLENGE_KIND: &str = "totp_enrollment_pending";
-#[cfg(all(feature = "totp", any(feature = "local", feature = "ldap", feature = "oidc")))]
+#[cfg(all(feature = "totp", any(feature = "local", feature = "ldap", feature = "oidc", feature = "saml")))]
 const DEFAULT_MFA_CHALLENGE_TTL_SECS: i64 = 300;
 #[cfg(feature = "totp")]
 const DEFAULT_TOTP_ENROLL_TTL_SECS: i64 = 600;
@@ -272,6 +274,10 @@ pub struct AuthConfig {
     /// (default `false`, since enterprise OIDC `IdPs` typically enforce MFA upstream; `disabled` and `locked_until`
     /// are ALWAYS enforced on OIDC logins regardless of this setting).
     pub enforce_local_mfa_for_oidc: bool,
+    /// Opt-in: enforce local TOTP MFA on SAML 2.0 logins when the bound `UserRecord` has `totp_enabled == true`
+    /// (default `false`, mirroring [`Self::enforce_local_mfa_for_oidc`]; `disabled` and `locked_until`
+    /// are ALWAYS enforced on SAML logins regardless of this setting).
+    pub enforce_local_mfa_for_saml: bool,
     /// Scoped API token configuration (`feature = "api-tokens"`).
     #[cfg(feature = "api-tokens")]
     pub api_tokens: api_tokens::ApiTokenConfig,
@@ -291,6 +297,7 @@ impl Default for AuthConfig {
             ldap_fallback_to_local: true,
             require_durable_audit: false,
             enforce_local_mfa_for_oidc: false,
+            enforce_local_mfa_for_saml: false,
             #[cfg(feature = "api-tokens")]
             api_tokens: api_tokens::ApiTokenConfig::default(),
         }
@@ -344,6 +351,12 @@ impl AuthConfig {
     #[must_use]
     pub fn with_enforce_local_mfa_for_oidc(mut self, enforce: bool) -> Self {
         self.enforce_local_mfa_for_oidc = enforce;
+        self
+    }
+
+    #[must_use]
+    pub fn with_enforce_local_mfa_for_saml(mut self, enforce: bool) -> Self {
+        self.enforce_local_mfa_for_saml = enforce;
         self
     }
 
@@ -432,8 +445,23 @@ pub struct ActiveProvidersInfo {
     pub ldap_providers: Vec<String>,
     pub totp: bool,
     pub oidc: Vec<String>,
+    #[serde(default)]
+    pub saml: Vec<String>,
+    #[serde(default)]
+    pub webauthn: bool,
     pub kz_ncalayer: bool,
     pub kz_egov_qr: bool,
+}
+
+#[cfg(feature = "saml")]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredSamlRequest {
+    provider: String,
+    request_id: String,
+    relay_state_hash: String,
+    #[serde(default)]
+    redirect_to: Option<String>,
 }
 
 #[cfg(feature = "totp")]
@@ -480,6 +508,17 @@ pub struct AuthService {
     ldap_providers: Vec<(String, Arc<providers::ldap::LdapProvider>)>,
     #[cfg(feature = "ldap")]
     ldap_resolver: Option<Arc<dyn providers::LdapProviderResolver>>,
+    #[cfg(feature = "saml")]
+    saml_providers: BTreeMap<String, Arc<providers::saml::SamlProvider>>,
+    #[cfg(feature = "saml")]
+    saml_resolver: Option<Arc<dyn providers::saml::SamlProviderResolver>>,
+    #[cfg(feature = "webauthn")]
+    webauthn:
+        Option<(Arc<providers::webauthn::WebAuthnProvider>, Arc<dyn providers::webauthn::WebAuthnCredentialStore>)>,
+    /// Per-service CSPRNG fallback key used to derive deterministic anti-enumeration dummy
+    /// WebAuthn credential IDs when `master_key` is not configured.
+    #[cfg(feature = "webauthn")]
+    webauthn_dummy_key: MasterKey,
     #[cfg(feature = "kz")]
     kz_backend: Option<(providers::kz::KzConfig, Arc<dyn providers::kz::KzEdsVerifier>)>,
 }
@@ -546,6 +585,14 @@ impl AuthService {
             ldap_providers: Vec::new(),
             #[cfg(feature = "ldap")]
             ldap_resolver: None,
+            #[cfg(feature = "saml")]
+            saml_providers: BTreeMap::new(),
+            #[cfg(feature = "saml")]
+            saml_resolver: None,
+            #[cfg(feature = "webauthn")]
+            webauthn: None,
+            #[cfg(feature = "webauthn")]
+            webauthn_dummy_key: MasterKey::generate(),
             #[cfg(feature = "kz")]
             kz_backend: None,
         }
@@ -641,6 +688,36 @@ impl AuthService {
         self
     }
 
+    /// Registers a static SAML 2.0 Service Provider (`SP`) configuration.
+    #[cfg(feature = "saml")]
+    #[must_use]
+    pub fn with_saml_provider(mut self, provider: providers::saml::SamlProvider) -> Self {
+        let name = provider.config().name.clone();
+        self.saml_providers.insert(name, Arc::new(provider));
+        self
+    }
+
+    /// Attaches a dynamic runtime [`SamlProviderResolver`] checked whenever a provider name is not
+    /// in the static map (enables DB-backed multi-tenant SAML `IdP` CRUD without restarts).
+    #[cfg(feature = "saml")]
+    #[must_use]
+    pub fn with_saml_provider_resolver(mut self, resolver: Arc<dyn providers::saml::SamlProviderResolver>) -> Self {
+        self.saml_resolver = Some(resolver);
+        self
+    }
+
+    /// Configures the WebAuthn / Passkeys verifier and persistent credential store.
+    #[cfg(feature = "webauthn")]
+    #[must_use]
+    pub fn with_webauthn(
+        mut self,
+        provider: providers::webauthn::WebAuthnProvider,
+        store: Arc<dyn providers::webauthn::WebAuthnCredentialStore>,
+    ) -> Self {
+        self.webauthn = Some((Arc::new(provider), store));
+        self
+    }
+
     #[cfg(feature = "kz")]
     #[must_use]
     pub fn with_kz_eds(
@@ -686,6 +763,12 @@ impl AuthService {
     #[must_use]
     pub fn api_tokens(&self) -> Option<&Arc<dyn api_tokens::ApiTokenStore>> {
         self.api_tokens.as_ref()
+    }
+
+    #[cfg(feature = "webauthn")]
+    #[must_use]
+    pub fn webauthn_credentials(&self) -> Option<&Arc<dyn providers::webauthn::WebAuthnCredentialStore>> {
+        self.webauthn.as_ref().map(|(_, store)| store)
     }
 
     /// Purges expired/revoked sessions and expired challenges from the underlying stores.
@@ -734,31 +817,41 @@ impl AuthService {
         #[cfg(not(feature = "oidc"))]
         let oidc = Vec::new();
 
+        #[cfg(feature = "saml")]
+        let saml: Vec<String> = self.saml_providers.keys().cloned().collect();
+        #[cfg(not(feature = "saml"))]
+        let saml = Vec::new();
+
+        #[cfg(feature = "webauthn")]
+        let webauthn = self.webauthn.is_some();
+        #[cfg(not(feature = "webauthn"))]
+        let webauthn = false;
+
         #[cfg(feature = "kz")]
         let (kz_ncalayer, kz_egov_qr) =
             self.kz_backend.as_ref().map_or((false, false), |(cfg, _)| (cfg.enable_ncalayer, cfg.enable_egov_qr));
         #[cfg(not(feature = "kz"))]
         let (kz_ncalayer, kz_egov_qr) = (false, false);
 
-        ActiveProvidersInfo { local, ldap, ldap_providers, totp, oidc, kz_ncalayer, kz_egov_qr }
+        ActiveProvidersInfo { local, ldap, ldap_providers, totp, oidc, saml, webauthn, kz_ncalayer, kz_egov_qr }
     }
 
-    /// Returns metadata describing all active authentication methods, including dynamic OIDC/LDAP resolvers.
+    /// Returns metadata describing all active authentication methods, including dynamic OIDC/LDAP/SAML resolvers.
     ///
     /// # Errors
-    /// Returns [`AuthError`] if querying a dynamic OIDC or LDAP provider resolver fails.
+    /// Returns [`AuthError`] if querying a dynamic OIDC, LDAP, or SAML provider resolver fails.
     #[cfg_attr(
-        not(any(feature = "oidc", feature = "ldap")),
+        not(any(feature = "oidc", feature = "ldap", feature = "saml")),
         expect(
             clippy::unused_async,
             clippy::unused_async_trait_impl,
-            reason = "public async API awaits dynamic OIDC/LDAP resolvers when those features are enabled"
+            reason = "public async API awaits dynamic OIDC/LDAP/SAML resolvers when those features are enabled"
         )
     )]
     pub async fn active_providers_async(&self) -> Result<ActiveProvidersInfo, AuthError> {
-        #[cfg(any(feature = "oidc", feature = "ldap"))]
+        #[cfg(any(feature = "oidc", feature = "ldap", feature = "saml"))]
         let mut info = self.active_providers();
-        #[cfg(not(any(feature = "oidc", feature = "ldap")))]
+        #[cfg(not(any(feature = "oidc", feature = "ldap", feature = "saml")))]
         let info = self.active_providers();
 
         #[cfg(feature = "oidc")]
@@ -782,7 +875,28 @@ impl AuthService {
             info.ldap = !info.ldap_providers.is_empty();
         }
 
+        #[cfg(feature = "saml")]
+        if let Some(resolver) = &self.saml_resolver {
+            let dynamic = resolver.list_saml_provider_names().await?;
+            for name in dynamic {
+                if !info.saml.contains(&name) {
+                    info.saml.push(name);
+                }
+            }
+        }
+
         Ok(info)
+    }
+
+    #[cfg(feature = "saml")]
+    async fn resolve_saml_provider(&self, name: &str) -> Result<Option<Arc<providers::saml::SamlProvider>>, AuthError> {
+        if let Some(p) = self.saml_providers.get(name) {
+            return Ok(Some(Arc::clone(p)));
+        }
+        if let Some(resolver) = &self.saml_resolver {
+            return resolver.resolve_saml_provider(name).await;
+        }
+        Ok(None)
     }
 
     #[cfg(feature = "oidc")]
@@ -2007,7 +2121,7 @@ impl AuthService {
     }
 
     /// Creates a short-lived single-use MFA challenge token (TTL 5 min), storing ONLY `SHA-256(token)` as the challenge ID.
-    #[cfg(all(feature = "totp", any(feature = "local", feature = "ldap", feature = "oidc")))]
+    #[cfg(all(feature = "totp", any(feature = "local", feature = "ldap", feature = "oidc", feature = "saml")))]
     async fn create_mfa_challenge(
         &self,
         user_id: &str,
@@ -2698,7 +2812,7 @@ impl AuthService {
         let mut amr = pending.initial_amr;
         amr.push(mfa_amr);
 
-        let subject = if matches!(pending.auth_method, AuthMethod::Ldap | AuthMethod::Oidc) {
+        let subject = if matches!(pending.auth_method, AuthMethod::Ldap | AuthMethod::Oidc | AuthMethod::Saml) {
             user.external_sub.clone().unwrap_or_else(|| user.id.clone())
         } else {
             user.id.clone()
@@ -3294,7 +3408,7 @@ impl AuthService {
         Ok((issued, identity.redirect_to))
     }
 
-    #[cfg(any(feature = "oidc", feature = "ldap"))]
+    #[cfg(any(feature = "oidc", feature = "ldap", feature = "saml"))]
     #[expect(clippy::too_many_arguments, reason = "internal federated user upsert helper")]
     async fn upsert_external_user(
         &self,
@@ -4041,6 +4155,842 @@ impl AuthService {
         )
         .await?;
         Ok(revoked)
+    }
+
+    // ── SAML 2.0 Service Provider (`feature = "saml"`) ─────────────────────
+
+    /// Returns the configured `AuthnRequest` TTL for a static or dynamically resolved SAML provider,
+    /// or `Ok(None)` if unknown.
+    #[cfg(all(feature = "saml", feature = "axum"))]
+    pub(crate) async fn saml_provider_request_ttl_secs(&self, provider_name: &str) -> Result<Option<i64>, AuthError> {
+        Ok(self.resolve_saml_provider(provider_name).await?.map(|p| p.config().request_ttl_secs))
+    }
+
+    /// Emits an `AUTH_LOGIN_FAIL` audit event for a SAML 2.0 flow failure.
+    #[cfg(all(feature = "saml", feature = "axum"))]
+    pub(crate) async fn audit_saml_failure(
+        &self,
+        provider_name: &str,
+        reason: &str,
+        ctx: &RequestContext,
+    ) -> Result<(), AuthError> {
+        self.emit_audit(
+            AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                .with_method(AuthMethod::Saml)
+                .with_ip(ctx.ip_addr.clone())
+                .with_detail("provider", provider_name)
+                .with_reason(reason),
+        )
+        .await
+    }
+
+    /// Returns the XML-escaped SAML 2.0 Service Provider Metadata document for `provider_name`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Forbidden`] if `provider_name` is unknown, or [`AuthError`] if resolving fails.
+    #[cfg(feature = "saml")]
+    #[tracing::instrument(skip_all, fields(provider = %provider_name))]
+    pub async fn saml_sp_metadata_xml(&self, provider_name: &str) -> Result<String, AuthError> {
+        let provider = self
+            .resolve_saml_provider(provider_name)
+            .await?
+            .ok_or_else(|| AuthError::Forbidden("unknown SAML provider".into()))?;
+        Ok(provider.sp_metadata_xml())
+    }
+
+    /// Starts an SP-initiated SAML 2.0 login flow for `provider_name`.
+    ///
+    /// Generates a cryptographically random `AuthnRequest/@ID` and an opaque 256-bit `RelayState`
+    /// token, persists only `SHA-256(relay_state)` + `redirect_to` in [`ChallengeStore`] with the
+    /// provider's `request_ttl_secs`, and returns [`SamlStartResult`].
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Forbidden`] if `provider_name` is unknown, or [`AuthError`] on config/store failure.
+    #[cfg(feature = "saml")]
+    #[tracing::instrument(skip_all, fields(provider = %provider_name))]
+    pub async fn start_saml_login(
+        &self,
+        provider_name: &str,
+        redirect_to: Option<String>,
+    ) -> Result<SamlStartResult, AuthError> {
+        let provider = self
+            .resolve_saml_provider(provider_name)
+            .await?
+            .ok_or_else(|| AuthError::Forbidden("unknown SAML provider".into()))?;
+        let now = crypto::now_unix_secs();
+        let relay_state = generate_opaque_token();
+        let authn_req = provider.build_authn_request(Some(relay_state.expose()), now)?;
+
+        let stored = StoredSamlRequest {
+            provider: provider_name.to_owned(),
+            request_id: authn_req.id.clone(),
+            relay_state_hash: sha256_hex(relay_state.expose().as_bytes()),
+            redirect_to,
+        };
+        let payload = serde_json::to_value(&stored)
+            .map_err(|e| AuthError::storage_with_source("failed to serialize SAML request challenge", e))?;
+        let key = providers::saml::saml_request_storage_key(provider_name, &authn_req.id);
+        let kind = providers::saml::saml_request_challenge_kind(provider_name);
+        self.challenges.put_challenge(&key, &kind, "", payload, authn_req.expires_at).await?;
+
+        Ok(SamlStartResult {
+            request_id: authn_req.id,
+            binding: authn_req.binding,
+            redirect_url: authn_req.redirect_url,
+            post_action_url: authn_req.post_action_url,
+            post_saml_request_b64: authn_req.post_saml_request_b64,
+            relay_state,
+            expires_at: authn_req.expires_at,
+        })
+    }
+
+    /// Verifies a SAML 2.0 ACS POST callback (`SAMLResponse` + `RelayState`), enforces single-use
+    /// `InResponseTo` consumption and atomic `Assertion/@ID` replay protection, upserts the federated
+    /// user, and issues a rotated session with `AuthMethod::Saml` and `Amr::Sso`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError`] on rate-limiting, unknown provider, invalid/replayed challenge or
+    /// assertion, XML/signature/condition verification failure, account disabled/locked,
+    /// [`AuthError::MfaRequired`], or store/audit failure.
+    #[cfg(feature = "saml")]
+    #[tracing::instrument(skip_all, fields(provider = %provider_name))]
+    pub async fn complete_saml_acs(
+        &self,
+        provider_name: &str,
+        saml_response_b64: &str,
+        relay_state: Option<&str>,
+        ctx: &RequestContext,
+    ) -> Result<(IssuedSession, Option<String>), AuthError> {
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+        self.complete_saml_acs_inner(provider_name, saml_response_b64, relay_state, ctx, now).await
+    }
+
+    #[cfg(feature = "saml")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "linear SAML ACS verification, single-use InResponseTo, assertion replay guard, upsert, and audit"
+    )]
+    pub(crate) async fn complete_saml_acs_inner(
+        &self,
+        provider_name: &str,
+        saml_response_b64: &str,
+        relay_state: Option<&str>,
+        ctx: &RequestContext,
+        now: i64,
+    ) -> Result<(IssuedSession, Option<String>), AuthError> {
+        let provider = self
+            .resolve_saml_provider(provider_name)
+            .await?
+            .ok_or_else(|| AuthError::Forbidden("unknown SAML provider".into()))?;
+
+        let fail_audit = |reason: &str| {
+            AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                .with_method(AuthMethod::Saml)
+                .with_ip(ctx.ip_addr.clone())
+                .with_detail("provider", provider_name)
+                .with_reason(reason)
+        };
+
+        let in_response_to = match providers::saml::extract_saml_in_response_to(saml_response_b64) {
+            Ok(irt) => irt,
+            Err(err) => {
+                self.emit_audit(fail_audit("saml_invalid_xml_or_missing_in_response_to")).await?;
+                return Err(err);
+            }
+        };
+
+        let req_key = providers::saml::saml_request_storage_key(provider_name, &in_response_to);
+        let req_kind = providers::saml::saml_request_challenge_kind(provider_name);
+        let Some(challenge) = self.challenges.get_challenge(&req_key, &req_kind).await? else {
+            self.emit_audit(fail_audit("saml_request_not_found_or_expired")).await?;
+            return Err(AuthError::InvalidChallenge);
+        };
+        let Ok(pending): Result<StoredSamlRequest, _> = serde_json::from_value(challenge.payload) else {
+            self.emit_audit(fail_audit("saml_corrupt_request_challenge")).await?;
+            return Err(AuthError::InvalidChallenge);
+        };
+        if pending.provider != provider_name || pending.request_id != in_response_to {
+            self.emit_audit(fail_audit("saml_request_provider_mismatch")).await?;
+            return Err(AuthError::InvalidChallenge);
+        }
+
+        // Verify opaque RelayState hash in constant time (prevents RelayState forgery / stripping).
+        let relay_ok = relay_state
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|rs| crypto::ct_eq(sha256_hex(rs.as_bytes()).as_bytes(), pending.relay_state_hash.as_bytes()));
+        if !relay_ok {
+            self.emit_audit(fail_audit("saml_relay_state_mismatch")).await?;
+            return Err(AuthError::InvalidChallenge);
+        }
+
+        // Cryptographically verify XMLDSig, anti-XSW, Destination, Issuer, InResponseTo, Conditions, Audience.
+        let identity = match provider.verify_saml_response(saml_response_b64, Some(&pending.request_id), now) {
+            Ok(id) => id,
+            Err(err) => {
+                self.emit_audit(fail_audit("saml_response_verification_failed")).await?;
+                return Err(err);
+            }
+        };
+
+        // Atomically consume the single-use AuthnRequest challenge (blocks concurrent InResponseTo replay).
+        if self.challenges.consume_challenge_once(&req_key, &req_kind).await?.is_none() {
+            self.emit_audit(fail_audit("saml_request_replayed")).await?;
+            return Err(AuthError::InvalidChallenge);
+        }
+
+        // Atomically insert Assertion/@ID into replay protection cache covering the full
+        // valid lifetime of the assertion (+ clock skew), matching `MAX_SAML_ASSERTION_LIFETIME_SECS`.
+        let replay_key = providers::saml::saml_replay_storage_key(provider_name, &identity.assertion_id);
+        let replay_kind = providers::saml::saml_replay_challenge_kind(provider_name);
+        let skew = provider.config().clock_skew_secs;
+        let max_replay_exp = now
+            .saturating_add(providers::saml::MAX_SAML_ASSERTION_LIFETIME_SECS)
+            .saturating_add(skew.saturating_mul(2));
+        let default_replay_exp = now.saturating_add(provider.config().request_ttl_secs.max(3_600));
+        let raw_replay_exp = identity.not_on_or_after.map_or(default_replay_exp, |exp| exp.saturating_add(skew));
+        let replay_expires_at = raw_replay_exp.clamp(now.saturating_add(60), max_replay_exp);
+        let fresh_assertion = self
+            .challenges
+            .put_challenge_if_absent(
+                &replay_key,
+                &replay_kind,
+                "",
+                serde_json::json!({ "provider": provider_name }),
+                replay_expires_at,
+            )
+            .await?;
+        if !fresh_assertion {
+            self.emit_audit(fail_audit("saml_assertion_replayed")).await?;
+            return Err(AuthError::InvalidChallenge);
+        }
+
+        let ext_provider = format!("saml:{provider_name}");
+        let managed_keys: Vec<String> = provider.config().attribute_map.keys().cloned().collect();
+        let user = self
+            .upsert_external_user(
+                &ext_provider,
+                &identity.name_id,
+                &identity.username,
+                identity.display_name,
+                identity.email,
+                identity.groups,
+                &managed_keys,
+                identity.attributes,
+                provider.config().allow_jit_provisioning,
+                now,
+                AuthMethod::Saml,
+                ctx,
+            )
+            .await?;
+
+        if let Some(until) = user.locked_until
+            && now < until
+        {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id), Some(user.username))
+                    .with_method(AuthMethod::Saml)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_detail("provider", provider_name)
+                    .with_reason("account_locked"),
+            )
+            .await?;
+            return Err(AuthError::AccountLocked { until_unix: until });
+        }
+
+        if self.config.enforce_local_mfa_for_saml && user.totp_enabled {
+            #[cfg(not(feature = "totp"))]
+            return Err(AuthError::config(
+                "enforce_local_mfa_for_saml is enabled for a TOTP user, but crate was built without feature 'totp'",
+            ));
+
+            #[cfg(feature = "totp")]
+            {
+                let challenge_token = self
+                    .create_mfa_challenge(&user.id, AuthMethod::Saml, vec![Amr::Sso], Some(provider_name.to_owned()))
+                    .await?;
+                return Err(AuthError::MfaRequired { challenge_token });
+            }
+        }
+
+        let amr = vec![Amr::Sso];
+        let amr_verified_at: BTreeMap<Amr, i64> = amr.iter().copied().map(|a| (a, now)).collect();
+        let issued = self
+            .issue_session_with_metadata(
+                &user,
+                AuthMethod::Saml,
+                amr,
+                amr_verified_at,
+                identity.name_id,
+                BTreeMap::new(),
+                Some(provider_name.to_owned()),
+                None,
+                ctx,
+                now,
+            )
+            .await?;
+
+        self.emit_audit_or_revoke_session(
+            AuditEvent::new(AuditEventType::AuthLoginOk, AuditOutcome::Success)
+                .with_actor(Some(user.id), Some(user.username))
+                .with_method(AuthMethod::Saml)
+                .with_session_id(issued.session.session_id.clone())
+                .with_ip(ctx.ip_addr.clone())
+                .with_detail("provider", provider_name)
+                .with_detail("assertion_id", identity.assertion_id),
+            &issued.session.session_id,
+        )
+        .await?;
+
+        Ok((issued, pending.redirect_to))
+    }
+
+    // ── WebAuthn / Passkeys (`feature = "webauthn"`) ───────────────────────
+
+    #[cfg(feature = "webauthn")]
+    fn require_webauthn(
+        &self,
+    ) -> Result<
+        (&Arc<providers::webauthn::WebAuthnProvider>, &Arc<dyn providers::webauthn::WebAuthnCredentialStore>),
+        AuthError,
+    > {
+        self.webauthn
+            .as_ref()
+            .map(|(p, s)| (p, s))
+            .ok_or_else(|| AuthError::Forbidden("WebAuthn provider is not configured".into()))
+    }
+
+    #[cfg(feature = "webauthn")]
+    fn webauthn_reg_storage_key(user_id: &str, challenge_id: &str) -> String {
+        format!("webauthn_reg:{}", sha256_hex(format!("{user_id}:{challenge_id}").as_bytes()))
+    }
+
+    #[cfg(feature = "webauthn")]
+    fn webauthn_auth_storage_key(challenge_id: &str) -> String {
+        format!("webauthn_auth:{}", sha256_hex(challenge_id.as_bytes()))
+    }
+
+    #[cfg(feature = "webauthn")]
+    fn webauthn_audit_prefix(credential_id_b64: &str) -> String {
+        credential_id_b64.chars().take(12).collect()
+    }
+
+    /// Starts a WebAuthn / Passkey registration ceremony for an authenticated interactive user.
+    ///
+    /// Persists the single-use registration challenge in [`ChallengeStore`] scoped strictly to
+    /// `principal.user_id` with the provider's `challenge_ttl_secs`. Rejects API tokens.
+    ///
+    /// # Errors
+    /// Returns [`AuthError`] on API-token rejection, rate-limiting, unconfigured WebAuthn,
+    /// disabled/locked user, credential quota reached, or store failure.
+    #[cfg(feature = "webauthn")]
+    #[tracing::instrument(skip_all, fields(user_id = %principal.user_id))]
+    pub async fn begin_webauthn_registration(
+        &self,
+        principal: &Principal,
+        ctx: &RequestContext,
+    ) -> Result<WebAuthnRegistrationStartResponse, AuthError> {
+        if principal.is_api_token() {
+            return Err(AuthError::Forbidden("API tokens cannot register WebAuthn credentials".into()));
+        }
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+        let (provider, cred_store) = self.require_webauthn()?;
+
+        let user = self.users.find_by_id(&principal.user_id).await?.ok_or(AuthError::Unauthorized)?;
+        if user.disabled {
+            return Err(AuthError::Unauthorized);
+        }
+        if let Some(until) = user.locked_until
+            && now < until
+        {
+            return Err(AuthError::AccountLocked { until_unix: until });
+        }
+        if user.must_change_password {
+            return Err(AuthError::Forbidden("password change is required before registering passkeys".into()));
+        }
+
+        let existing = cred_store.list_for_user(&user.id).await?;
+        let existing_ids: Vec<String> = existing.into_iter().map(|c| c.credential_id_b64).collect();
+        let display_name = user.display_name.as_deref().unwrap_or(&user.username);
+        let (state, options) =
+            provider.start_registration(&user.id, &user.username, display_name, &existing_ids, now)?;
+
+        let key = Self::webauthn_reg_storage_key(&user.id, &state.challenge_id);
+        let payload = serde_json::to_value(&state)
+            .map_err(|e| AuthError::storage_with_source("failed to serialize WebAuthn registration challenge", e))?;
+        self.challenges
+            .put_challenge(&key, providers::webauthn::WEBAUTHN_REG_CHALLENGE_KIND, "", payload, state.expires_at)
+            .await?;
+
+        Ok(WebAuthnRegistrationStartResponse { challenge_id: state.challenge_id, options })
+    }
+
+    /// Completes a WebAuthn / Passkey registration ceremony for an authenticated interactive user.
+    ///
+    /// Atomically consumes the user-bound single-use challenge before verifying the attestation,
+    /// re-checks per-user credential quotas, enforces global credential uniqueness, persists the
+    /// credential, and emits `AUTH_WEBAUTHN_REGISTERED`. Rejects API tokens.
+    ///
+    /// # Errors
+    /// Returns [`AuthError`] on API-token rejection, rate-limiting, unconfigured WebAuthn,
+    /// invalid/replayed challenge, attestation verification failure, quota exceeded, or store/audit failure.
+    #[cfg(feature = "webauthn")]
+    #[tracing::instrument(skip_all, fields(user_id = %principal.user_id))]
+    pub async fn finish_webauthn_registration(
+        &self,
+        principal: &Principal,
+        challenge_id: &str,
+        response: &providers::webauthn::RegistrationCredentialResponse,
+        label: Option<String>,
+        ctx: &RequestContext,
+    ) -> Result<WebAuthnCredentialSummary, AuthError> {
+        if principal.is_api_token() {
+            return Err(AuthError::Forbidden("API tokens cannot register WebAuthn credentials".into()));
+        }
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+        let (provider, cred_store) = self.require_webauthn()?;
+
+        let user = self.users.find_by_id(&principal.user_id).await?.ok_or(AuthError::Unauthorized)?;
+        if user.disabled {
+            return Err(AuthError::Unauthorized);
+        }
+        if let Some(until) = user.locked_until
+            && now < until
+        {
+            return Err(AuthError::AccountLocked { until_unix: until });
+        }
+        if user.must_change_password {
+            return Err(AuthError::Forbidden("password change is required before registering passkeys".into()));
+        }
+
+        let key = Self::webauthn_reg_storage_key(&user.id, challenge_id);
+        let Some(raw_state) =
+            self.challenges.consume_challenge_once(&key, providers::webauthn::WEBAUTHN_REG_CHALLENGE_KIND).await?
+        else {
+            return Err(AuthError::InvalidChallenge);
+        };
+        let state: providers::webauthn::RegistrationChallengeState =
+            serde_json::from_value(raw_state).map_err(|_| AuthError::InvalidChallenge)?;
+        if state.user_id != user.id || state.challenge_id != challenge_id {
+            return Err(AuthError::InvalidChallenge);
+        }
+
+        let record = provider.finish_registration(&state, response, label, now)?;
+
+        let summary = record.to_summary();
+        let alg_str = record.algorithm.as_str();
+        let backup_eligible = record.backup_eligible;
+        let prefix = Self::webauthn_audit_prefix(&record.credential_id_b64);
+        match cred_store.create_credential_bounded(record, provider.config().max_credentials_per_user).await? {
+            providers::webauthn::CreateCredentialOutcome::Created => {}
+            providers::webauthn::CreateCredentialOutcome::AlreadyExists => {
+                return Err(AuthError::Forbidden("WebAuthn credential is already registered".into()));
+            }
+            providers::webauthn::CreateCredentialOutcome::QuotaExceeded => {
+                return Err(AuthError::Forbidden("maximum number of WebAuthn credentials reached".into()));
+            }
+        }
+
+        self.emit_audit(
+            AuditEvent::new(AuditEventType::AuthWebAuthnRegistered, AuditOutcome::Success)
+                .with_actor(Some(user.id), Some(user.username))
+                .with_method(principal.auth_method)
+                .with_session_id(principal.session_id.clone())
+                .with_ip(ctx.ip_addr.clone())
+                .with_detail("authenticator_prefix", prefix)
+                .with_detail("algorithm", alg_str)
+                .with_detail("backup_eligible", backup_eligible.to_string()),
+        )
+        .await?;
+
+        Ok(summary)
+    }
+
+    /// Starts a WebAuthn / Passkey authentication ceremony (`POST /webauthn/authenticate/begin`).
+    ///
+    /// - When `username` is `None`, starts a discoverable / resident passkey ceremony (requires
+    ///   `WebAuthnConfig::allow_discoverable_login == true`).
+    /// - When `username` is `Some(name)`, returns a uniform synthetic dummy challenge if the user
+    ///   does not exist, is disabled, is locked, or has no registered passkeys (preventing account
+    ///   enumeration).
+    ///
+    /// # Errors
+    /// Returns [`AuthError`] on rate-limiting, unconfigured WebAuthn, disabled discoverable login,
+    /// or store failure.
+    #[cfg(feature = "webauthn")]
+    #[tracing::instrument(skip_all)]
+    pub async fn begin_webauthn_authentication(
+        &self,
+        username: Option<&str>,
+        ctx: &RequestContext,
+    ) -> Result<WebAuthnAuthenticationStartResponse, AuthError> {
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+        let (provider, cred_store) = self.require_webauthn()?;
+
+        let trimmed_user = username.map(str::trim).filter(|s| !s.is_empty());
+        let (state, options) = if let Some(uname) = trimmed_user {
+            let user_opt = self.users.find_by_username(uname).await?;
+            let eligible = match user_opt {
+                Some(u) if !u.disabled && u.locked_until.is_none_or(|until| now >= until) => {
+                    let creds = cred_store.list_for_user(&u.id).await?;
+                    if creds.is_empty() { None } else { Some((u, creds)) }
+                }
+                _ => None,
+            };
+            if let Some((user, creds)) = eligible {
+                provider.start_authentication(Some(&user.id), &creds, now)?
+            } else {
+                // Anti-enumeration: emit an indistinguishable dummy challenge that is never persisted
+                // in ChallengeStore so any finish attempt fails closed with 401.
+                // Derive `dummy_cred_id` deterministically via keyed HMAC-SHA256 from normalized
+                // `username` so repeated probes for the same username return a stable ID (blocking
+                // the 2-request randomness oracle).
+                let dummy_id = generate_opaque_token().expose().to_owned();
+                let dummy_challenge = generate_opaque_token().expose().to_owned();
+                let hmac_key = self.master_key.as_ref().unwrap_or(&self.webauthn_dummy_key);
+                let normalized_uname = uname.trim().to_lowercase();
+                let dummy_cred_id =
+                    hmac_key.hmac_sha256_b64url(b"webauthn:dummy-cred:v1", normalized_uname.as_bytes())?;
+                let timeout_ms =
+                    u64::try_from(provider.config().challenge_ttl_secs).unwrap_or(300).saturating_mul(1_000);
+                let dummy_opts = providers::webauthn::PublicKeyCredentialRequestOptions {
+                    challenge: dummy_challenge,
+                    timeout: timeout_ms,
+                    rp_id: provider.config().rp_id.clone(),
+                    allow_credentials: vec![providers::webauthn::PublicKeyCredentialDescriptor {
+                        cred_type: "public-key".to_owned(),
+                        id: dummy_cred_id,
+                        transports: Vec::new(),
+                    }],
+                    user_verification: if provider.config().require_user_verification {
+                        "required".to_owned()
+                    } else {
+                        "preferred".to_owned()
+                    },
+                };
+                return Ok(WebAuthnAuthenticationStartResponse { challenge_id: dummy_id, options: dummy_opts });
+            }
+        } else {
+            provider.start_authentication(None, &[], now)?
+        };
+
+        let key = Self::webauthn_auth_storage_key(&state.challenge_id);
+        let payload = serde_json::to_value(&state)
+            .map_err(|e| AuthError::storage_with_source("failed to serialize WebAuthn auth challenge", e))?;
+        self.challenges
+            .put_challenge(&key, providers::webauthn::WEBAUTHN_AUTH_CHALLENGE_KIND, "", payload, state.expires_at)
+            .await?;
+
+        Ok(WebAuthnAuthenticationStartResponse { challenge_id: state.challenge_id, options })
+    }
+
+    /// Completes a WebAuthn / Passkey authentication ceremony (`POST /webauthn/authenticate/finish`).
+    ///
+    /// Atomically consumes the single-use challenge before verification, validates signature and
+    /// `signCount` monotonic progression (emitting severity-8 `AUTH_WEBAUTHN_CLONE_SUSPECTED` and
+    /// refusing login on clone or concurrent counter conflict), and issues a rotated session with
+    /// `AuthMethod::WebAuthn` and `Amr::WebAuthn`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError`] on rate-limiting, unconfigured WebAuthn, invalid/replayed challenge,
+    /// invalid/cloned assertion, disabled/locked user, or store/audit failure.
+    #[cfg(feature = "webauthn")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "linear WebAuthn assertion consumption, verification, clone detection, atomic counter, and issuance"
+    )]
+    #[tracing::instrument(skip_all)]
+    pub async fn finish_webauthn_authentication(
+        &self,
+        challenge_id: &str,
+        response: &providers::webauthn::AuthenticationCredentialResponse,
+        ctx: &RequestContext,
+    ) -> Result<IssuedSession, AuthError> {
+        let now = crypto::now_unix_secs();
+        self.check_ip_rate_limit(ctx, now)?;
+        let (provider, cred_store) = self.require_webauthn()?;
+
+        let key = Self::webauthn_auth_storage_key(challenge_id);
+        let Some(raw_state) =
+            self.challenges.consume_challenge_once(&key, providers::webauthn::WEBAUTHN_AUTH_CHALLENGE_KIND).await?
+        else {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                    .with_method(AuthMethod::WebAuthn)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("webauthn_invalid_or_expired_challenge"),
+            )
+            .await?;
+            return Err(AuthError::InvalidChallenge);
+        };
+        let state: providers::webauthn::AuthenticationChallengeState =
+            serde_json::from_value(raw_state).map_err(|_| AuthError::InvalidChallenge)?;
+        if state.challenge_id != challenge_id {
+            return Err(AuthError::InvalidChallenge);
+        }
+
+        let Ok(canonical_cred_id) = providers::webauthn::canonicalize_credential_id_b64(&response.id) else {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                    .with_method(AuthMethod::WebAuthn)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("webauthn_malformed_credential_id"),
+            )
+            .await?;
+            return Err(AuthError::InvalidCredentials);
+        };
+
+        let Some(cred) = cred_store.find_by_credential_id(&canonical_cred_id).await? else {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                    .with_method(AuthMethod::WebAuthn)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("webauthn_credential_not_found"),
+            )
+            .await?;
+            return Err(AuthError::InvalidCredentials);
+        };
+
+        // Reject cross-user credential substitution BEFORE querying or penalizing `cred.user_id`
+        // (prevents cross-user lockout DoS using a victim's public credential ID).
+        if let Some(expected_uid) = state.user_id.as_deref()
+            && expected_uid != cred.user_id
+        {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                    .with_method(AuthMethod::WebAuthn)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("webauthn_credential_user_mismatch"),
+            )
+            .await?;
+            return Err(AuthError::InvalidCredentials);
+        }
+
+        let Some(user) = self.users.find_by_id(&cred.user_id).await? else {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                    .with_method(AuthMethod::WebAuthn)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("user_not_found"),
+            )
+            .await?;
+            return Err(AuthError::InvalidCredentials);
+        };
+
+        // Verify the asymmetric WebAuthn signature FIRST before exposing account lock status or
+        // mutating any account state (prevents remote lockout DoS via discoverable login and
+        // eliminates unauthenticated `locked_until` status oracles via public credential IDs).
+        // Asymmetric 256-bit signatures over single-use 256-bit challenges cannot be brute-forced,
+        // so failed assertions are throttled by IP rate limiting + single-use challenges and NEVER
+        // call `record_login_failure`.
+        let outcome = match provider.finish_authentication(&state, &cred, response, now) {
+            Ok(out) => out,
+            Err(err) => {
+                let reason = if matches!(err, AuthError::InvalidCredentials) {
+                    "webauthn_assertion_verification_failed"
+                } else {
+                    "webauthn_assertion_rejected"
+                };
+                self.emit_audit(
+                    AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                        .with_actor(Some(user.id), Some(user.username))
+                        .with_method(AuthMethod::WebAuthn)
+                        .with_ip(ctx.ip_addr.clone())
+                        .with_reason(reason),
+                )
+                .await?;
+                return Err(if matches!(err, AuthError::InvalidChallenge) {
+                    AuthError::InvalidChallenge
+                } else {
+                    AuthError::InvalidCredentials
+                });
+            }
+        };
+
+        let verified = match outcome {
+            AssertionOutcome::Verified(v) => v,
+            AssertionOutcome::ClonedAuthenticator {
+                credential_id_b64,
+                stored_sign_count,
+                presented_sign_count,
+                ..
+            } => {
+                self.emit_audit(
+                    AuditEvent::new(AuditEventType::AuthWebAuthnCloneSuspected, AuditOutcome::Failure)
+                        .with_actor(Some(user.id), Some(user.username))
+                        .with_method(AuthMethod::WebAuthn)
+                        .with_ip(ctx.ip_addr.clone())
+                        .with_reason("webauthn_sign_count_regression")
+                        .with_detail("authenticator_prefix", Self::webauthn_audit_prefix(&credential_id_b64))
+                        .with_detail("stored_sign_count", stored_sign_count.to_string())
+                        .with_detail("presented_sign_count", presented_sign_count.to_string()),
+                )
+                .await?;
+                return Err(AuthError::InvalidCredentials);
+            }
+        };
+
+        if user.disabled {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id), Some(user.username))
+                    .with_method(AuthMethod::WebAuthn)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("account_disabled"),
+            )
+            .await?;
+            return Err(AuthError::InvalidCredentials);
+        }
+        if let Some(until) = user.locked_until
+            && now < until
+        {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthLoginFail, AuditOutcome::Failure)
+                    .with_actor(Some(user.id), Some(user.username))
+                    .with_method(AuthMethod::WebAuthn)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("account_locked"),
+            )
+            .await?;
+            return Err(AuthError::AccountLocked { until_unix: until });
+        }
+
+        // Atomically enforce monotonic sign_count in the store to defeat concurrent replay races.
+        let updated = cred_store
+            .update_sign_count(&verified.credential_id_b64, verified.new_sign_count, verified.backup_state, now)
+            .await?;
+        if !updated {
+            self.emit_audit(
+                AuditEvent::new(AuditEventType::AuthWebAuthnCloneSuspected, AuditOutcome::Failure)
+                    .with_actor(Some(user.id), Some(user.username))
+                    .with_method(AuthMethod::WebAuthn)
+                    .with_ip(ctx.ip_addr.clone())
+                    .with_reason("webauthn_concurrent_sign_count_conflict")
+                    .with_detail("authenticator_prefix", Self::webauthn_audit_prefix(&verified.credential_id_b64))
+                    .with_detail("presented_sign_count", verified.new_sign_count.to_string()),
+            )
+            .await?;
+            return Err(AuthError::InvalidCredentials);
+        }
+
+        if user.failed_attempts > 0 || user.locked_until.is_some() {
+            self.users.reset_login_failures(&user.id).await?;
+        }
+
+        let issued = self
+            .issue_session(&user, AuthMethod::WebAuthn, vec![Amr::WebAuthn], user.id.clone(), BTreeMap::new(), ctx)
+            .await?;
+
+        self.emit_audit_or_revoke_session(
+            AuditEvent::new(AuditEventType::AuthLoginOk, AuditOutcome::Success)
+                .with_actor(Some(user.id), Some(user.username))
+                .with_method(AuthMethod::WebAuthn)
+                .with_session_id(issued.session.session_id.clone())
+                .with_ip(ctx.ip_addr.clone())
+                .with_detail("authenticator_prefix", Self::webauthn_audit_prefix(&verified.credential_id_b64))
+                .with_detail("user_verified", verified.user_verified.to_string())
+                .with_detail("backup_state", verified.backup_state.to_string()),
+            &issued.session.session_id,
+        )
+        .await?;
+
+        Ok(issued)
+    }
+
+    /// Lists WebAuthn / Passkey credential summaries owned by `principal.user_id`.
+    /// Rejects API tokens (`AuthMethod::ApiToken`).
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Forbidden`] on API tokens or unconfigured WebAuthn,
+    /// [`AuthError::Unauthorized`] if the user is missing/disabled, or [`AuthError::Storage`] on store failure.
+    #[cfg(feature = "webauthn")]
+    pub async fn list_webauthn_credentials(
+        &self,
+        principal: &Principal,
+    ) -> Result<Vec<WebAuthnCredentialSummary>, AuthError> {
+        if principal.is_api_token() {
+            return Err(AuthError::Forbidden("API tokens cannot manage WebAuthn credentials".into()));
+        }
+        let (_, cred_store) = self.require_webauthn()?;
+        let user = self.users.find_by_id(&principal.user_id).await?.ok_or(AuthError::Unauthorized)?;
+        if user.disabled {
+            return Err(AuthError::Unauthorized);
+        }
+        let creds = cred_store.list_for_user(&user.id).await?;
+        Ok(creds.iter().map(WebAuthnCredentialRecord::to_summary).collect())
+    }
+
+    /// Deletes a WebAuthn / Passkey credential owned by `principal.user_id`, enforcing ownership
+    /// isolation and last-factor lockout protection.
+    ///
+    /// Returns `Ok(true)` if removed, `Ok(false)` if not found or owned by another user (uniform
+    /// non-existence semantics), or `Err(AuthError::Forbidden)` if deleting the credential would
+    /// remove the user's sole authentication factor (no local password, no external identity, and
+    /// no other passkeys). Rejects API tokens.
+    ///
+    /// # Errors
+    /// Returns [`AuthError`] on API-token rejection, unconfigured WebAuthn, lockout protection,
+    /// disabled user, or store/audit failure.
+    #[cfg(feature = "webauthn")]
+    #[tracing::instrument(skip_all, fields(user_id = %principal.user_id))]
+    pub async fn delete_webauthn_credential(
+        &self,
+        principal: &Principal,
+        credential_id_b64: &str,
+        ctx: &RequestContext,
+    ) -> Result<bool, AuthError> {
+        if principal.is_api_token() {
+            return Err(AuthError::Forbidden("API tokens cannot delete WebAuthn credentials".into()));
+        }
+        let (_, cred_store) = self.require_webauthn()?;
+        let user = self.users.find_by_id(&principal.user_id).await?.ok_or(AuthError::Unauthorized)?;
+        if user.disabled {
+            return Err(AuthError::Unauthorized);
+        }
+        let Ok(canonical_id) = providers::webauthn::canonicalize_credential_id_b64(credential_id_b64) else {
+            return Ok(false);
+        };
+
+        // Atomically enforce ownership AND last-factor lockout protection inside the store
+        // (eliminates concurrent DELETE TOCTOU races on passwordless accounts).
+        let has_local_password = user.password_hash.is_some();
+        let has_external_identity = user.external_provider.is_some() && user.external_sub.is_some();
+        let min_remaining = usize::from(!has_local_password && !has_external_identity);
+
+        match cred_store.delete_credential_if_above_min(&user.id, &canonical_id, min_remaining).await? {
+            providers::webauthn::DeleteCredentialOutcome::NotFound => Ok(false),
+            providers::webauthn::DeleteCredentialOutcome::BelowMinimum => {
+                self.emit_audit(
+                    AuditEvent::new(AuditEventType::AuthAccessDenied, AuditOutcome::Failure)
+                        .with_actor(Some(user.id), Some(user.username))
+                        .with_method(principal.auth_method)
+                        .with_session_id(principal.session_id.clone())
+                        .with_ip(ctx.ip_addr.clone())
+                        .with_reason("webauthn_last_factor_lockout_prevented"),
+                )
+                .await?;
+                Err(AuthError::Forbidden(
+                    "cannot delete the last authentication factor; configure another passkey or password first".into(),
+                ))
+            }
+            providers::webauthn::DeleteCredentialOutcome::Deleted => {
+                self.emit_audit(
+                    AuditEvent::new(AuditEventType::AuthWebAuthnRemoved, AuditOutcome::Success)
+                        .with_actor(Some(user.id), Some(user.username))
+                        .with_method(principal.auth_method)
+                        .with_session_id(principal.session_id.clone())
+                        .with_ip(ctx.ip_addr.clone())
+                        .with_detail("authenticator_prefix", Self::webauthn_audit_prefix(&canonical_id)),
+                )
+                .await?;
+                Ok(true)
+            }
+        }
     }
 }
 

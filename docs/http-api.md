@@ -31,7 +31,8 @@ with `403 Forbidden` to prevent token self-escalation.
 | Session cookie | `unbatch_sid` (`SessionConfig::cookie_name`) | `true` | `Lax` (configurable `Strict`) | `true` (`cookie_secure`) | `/` (`cookie_path`) | `absolute_timeout_secs` (0 on clear) | Opaque 256-bit session token (`SHA-256` stored server-side) |
 | Double-submit CSRF cookie (optional helper `build_csrf_cookie_header`) | `unbatch_csrf` (`AuthHttpConfig::csrf_cookie_name`) | `false` | Matches session | Matches session | Matches session | `absolute_timeout_secs` | JS-readable token matched against `X-CSRF-Token` |
 | OIDC Login CSRF state cookie | `unbatch_oidc_state` (`AuthHttpConfig::oidc_state_cookie_name`) | `true` | `Lax` | Matches session | Mount prefix (or `/` at root; host-only, no `Domain`) | Provider `challenge_ttl_secs` | Stores `SHA-256("{provider}:{state}")` to bind browser to OIDC flow |
-| OIDC MFA redirect cookie | `unbatch_mfa_challenge` (`AuthHttpConfig::oidc_mfa_cookie_name`) | `true` | `Lax` | Matches session | Matches session | `300` | Set only when `oidc_mfa_redirect_path` is configured and OIDC triggers local TOTP MFA |
+| SAML Login CSRF state cookie | `unbatch_saml_state` (`AuthHttpConfig::saml_state_cookie_name`) | `true` | `None` (when `cookie_secure = true`) / `Lax` (local HTTP) | Matches session | Mount prefix (or `/` at root; host-only, no `Domain`) | Provider `request_ttl_secs` | Stores `SHA-256("{provider}:{relay_state}")` to bind browser to SAML ACS `POST` callback |
+| OIDC / SAML MFA redirect cookie | `unbatch_mfa_challenge` (`AuthHttpConfig::oidc_mfa_cookie_name`) | `true` | `Lax` | Matches session | Matches session | `300` | Set when `oidc_mfa_redirect_path` or `saml_mfa_redirect_path` is configured and SSO triggers local TOTP MFA |
 
 ### CSRF Protection (`verify_csrf` / `csrf_middleware`)
 
@@ -57,7 +58,10 @@ State-changing browser endpoints (`POST /login`, `POST /password`, `POST /mfa/ve
 
 | Route Group | Max Body Size | Oversized Response |
 |---|---|---|
-| Standard JSON endpoints (`/login`, `/mfa/verify`, `/logout`, `/logout-all`, `/kz/ncalayer/challenge`, `/kz/egov-qr/init`, `/kz/egov-qr/{id}/exchange`) | **16 KiB** | `413 Payload Too Large` (`urn:unbatch:auth:payload-too-large`) |
+| Standard JSON endpoints (`/login`, `/mfa/verify`, `/logout`, `/logout-all`, `/webauthn/*/begin`, `/kz/ncalayer/challenge`, `/kz/egov-qr/init`, `/kz/egov-qr/{id}/exchange`) | **16 KiB** | `413 Payload Too Large` (`urn:unbatch:auth:payload-too-large`) |
+| WebAuthn finish endpoints (`POST /webauthn/register/finish`, `POST /webauthn/authenticate/finish`) | **128 KiB** | `413 Payload Too Large` (`urn:unbatch:auth:payload-too-large`) |
+| SCIM 2.0 provisioning endpoints (`/scim/v2/*`) | **256 KiB** | `413 Payload Too Large` (`application/scim+json`) |
+| SAML 2.0 ACS POST callback (`POST /saml/{provider}/acs`) | **1 MiB** | `413 Payload Too Large` (`urn:unbatch:auth:payload-too-large`) |
 | KZ EDS signature endpoints (`POST /kz/ncalayer/verify`, `PUT /kz/egov-qr/{id}/data`) | **3 MiB** | `413 Payload Too Large` (`urn:unbatch:auth:payload-too-large`) |
 
 ---
@@ -107,6 +111,8 @@ Returns active authentication methods configured on the server. No auth or CSRF 
   "ldap_providers": [],
   "totp": true,
   "oidc": ["keycloak"],
+  "saml": ["corp-idp"],
+  "webauthn": true,
   "kz_ncalayer": true,
   "kz_egov_qr": true
 }
@@ -256,6 +262,60 @@ Handles the IdP redirect back to the application.
 - **Response `307 Temporary Redirect`** (on success): Sets `Set-Cookie: unbatch_sid=...`, clears `unbatch_oidc_state`, and redirects to the validated `redirect_to` (or `default_post_login_redirect`).
 - **Response `303 See Other`** (on MFA required, when `oidc_mfa_redirect_path` is set): Sets `HttpOnly` `unbatch_mfa_challenge` cookie, clears `unbatch_oidc_state`, and redirects to `oidc_mfa_redirect_path`. Without `oidc_mfa_redirect_path`, returns JSON `202` `ProblemDetails` with `challenge_token`.
 - **Response `303 See Other`** (on error, when `oidc_error_redirect_path` is set): Redirects to `<oidc_error_redirect_path>?error=<public_error_code>`. Otherwise returns RFC 7807 `ProblemDetails`.
+
+---
+
+## 4b. SAML 2.0 SP Endpoints *(requires `saml`)*
+
+### `GET /auth/saml/{provider}/metadata`
+Returns the SP `<md:EntityDescriptor>` XML (`Content-Type: application/samlmetadata+xml; charset=utf-8`). Rate-limited via the polling limiter; unknown providers return `403 Forbidden`.
+
+### `GET /auth/saml/{provider}/login?redirect_to=/dashboard`
+Starts an SP-initiated SAML 2.0 `AuthnRequest` flow for `{provider}`.
+- Rate-limited per IP; unknown providers return `403 Forbidden`.
+- `redirect_to` is validated with `is_safe_relative_redirect` (open-redirect attempts return `400 Bad Request` and emit `AUTH_ACCESS_DENIED`).
+- Generates an opaque 256-bit `RelayState` (never embedding raw redirect URLs), stores `SHA-256(RelayState)` + validated `redirect_to` in `ChallengeStore`, and sets `HttpOnly` `unbatch_saml_state` cookie (`SameSite=None; Secure` when `cookie_secure = true`).
+- **Response `307 Temporary Redirect`** (`SamlBinding::HttpRedirect`) or **`200 OK` JSON** (`SamlBinding::HttpPost` with `{ binding, action_url, saml_request, relay_state, request_id, expires_at }`).
+
+### `POST /auth/saml/{provider}/acs`
+Handles the IdP `application/x-www-form-urlencoded` POST callback (`1 MiB` body cap).
+- Enforces `Content-Type: application/x-www-form-urlencoded`, rejects duplicate `SAMLResponse` / `RelayState` parameters, verifies the `unbatch_saml_state` cookie in constant time before touching `ChallengeStore` (without clearing the cookie on mismatch), and rejects DTD/`<!DOCTYPE`/XXE payloads.
+- Verifies XMLDSig, anti-XSW structure, `Destination`, `Issuer`, `InResponseTo`, `Audience`, `NotBefore`/`NotOnOrAfter` (+ `clock_skew_secs`, bounded to `MAX_SAML_ASSERTION_LIFETIME_SECS = 24h` so assertions cannot outlive the replay cache), atomically consumes the single-use `InResponseTo` challenge, and records `Assertion/@ID` atomically via `ChallengeStore::put_challenge_if_absent` to block assertion replay.
+- **Response `303 See Other`** (on success): Sets `Set-Cookie: unbatch_sid=...`, clears `unbatch_saml_state`, emits CEF-formatted `AUTH_LOGIN_OK`, and redirects to the validated `redirect_to` (or `default_post_login_redirect`).
+- Supports `AuthConfig::enforce_local_mfa_for_saml` (`saml_mfa_redirect_path` + `unbatch_mfa_challenge` cookie or `202` `ProblemDetails`) and `saml_error_redirect_path`.
+
+---
+
+## 4c. WebAuthn / Passkeys Endpoints *(requires `webauthn`)*
+
+Requires configuring `AuthService::with_webauthn(provider, credential_store)` (e.g., `PgAuthStore`, `RedbAuthStore`, or `MemoryAuthStore`).
+
+### `POST /auth/webauthn/register/begin`
+Starts a registration ceremony for an authenticated interactive user (`16 KiB` body limit). Enforces CSRF and active session; rejects API tokens (`403`). Returns `{ challenge_id, options }`.
+
+### `POST /auth/webauthn/register/finish`
+Atomically consumes the user-bound single-use registration challenge (`128 KiB` body limit), verifies attestation, enforces per-user credential quota and global credential uniqueness, persists the credential, and emits `AUTH_WEBAUTHN_REGISTERED`. Returns `201 Created` with `WebAuthnCredentialSummary` (never raw COSE key bytes).
+
+### `POST /auth/webauthn/authenticate/begin`
+Starts a username-first (`{ "username": "alice" }`) or discoverable passkey (empty body / `{}`) authentication ceremony (`16 KiB` body limit, CSRF enforced). Unknown, disabled, locked, or keyless usernames receive indistinguishable synthetic dummy options (anti-enumeration).
+
+### `POST /auth/webauthn/authenticate/finish`
+Atomically consumes the single-use authentication challenge (`128 KiB` body limit), rejects cross-user credential substitution before penalizing any account, verifies the assertion signature, enforces atomic monotonic `sign_count` progression in the store (emitting severity-8 `AUTH_WEBAUTHN_CLONE_SUSPECTED` on regression or concurrent race conflict), and returns `200 OK` with a rotated session cookie and `Principal` (`auth_method: "webauthn"`, `amr: ["webauthn"]`).
+
+### `GET /auth/webauthn/credentials`
+Lists `WebAuthnCredentialSummary[]` owned by the authenticated interactive user (strict user isolation; rejects API tokens).
+
+### `DELETE /auth/webauthn/credentials/{id}`
+Enforces CSRF, interactive session, ownership isolation (returns uniform `404 Not Found` for nonexistent or other users' credentials), and last-factor lockout protection (returns `403 Forbidden` if deleting the credential would remove the user's sole login factor). Returns `204 No Content` and emits `AUTH_WEBAUTHN_REMOVED`.
+
+---
+
+## 4d. SCIM 2.0 Provisioning Endpoints *(requires `scim`)*
+
+Mounted inside `auth_routes` at `/auth/scim/v2/*` when `AuthHttpState::with_scim(Arc<ScimService>)` is configured (fails closed with `403 Forbidden` `application/scim+json` otherwise), and also mountable at any custom prefix (e.g. `/scim/v2`) via `scim_routes()` / `mount_scim_routes(router, "/scim/v2")`.
+
+- Routes: `GET /ServiceProviderConfig`, `GET /ResourceTypes`, `GET /Schemas`, `GET|POST /Users`, `GET|PUT|PATCH|DELETE /Users/{id}`, `GET|POST /Groups`, `GET|PUT|PATCH|DELETE /Groups/{id}`.
+- Enforces `256 KiB` body cap, `Cache-Control: no-store` / `Pragma: no-cache`, per-IP rate limiting (`429 Too Many Requests` + `Retry-After`) + `AUTH_ACCESS_DENIED` SIEM audit on auth/rate-limit rejections, Bearer token auth with `scim:read` / `scim:write` scopes (or `admin` scope only when the API token owner also holds the `"admin"` role, plus optional `ScimConfig::required_api_token_owner_role`), bounded filter parsing, and pagination clamping to `ScimConfig::max_page_size`.
 
 ---
 

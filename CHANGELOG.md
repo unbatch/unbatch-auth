@@ -4,6 +4,15 @@ All notable changes to `unbatch-auth` are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
+### Added
+- `postgres`: Added idempotent migration `0003_scim_and_webauthn.sql` (`SCIM_AND_WEBAUTHN_MIGRATION_SQL`) and implemented persistent `ScimGroupStore`, `WebAuthnCredentialStore` (with row-locked per-user quota checks, `u32`-bounded atomic monotonic `sign_count`, and FK `ON DELETE CASCADE`), and atomic `ChallengeStore::put_challenge_if_absent` on `PgAuthStore`.
+- `redb`: Implemented transactional persistent `ScimGroupStore`, `WebAuthnCredentialStore`, cascade cleanup on `delete_user`, and atomic `ChallengeStore::put_challenge_if_absent` on `RedbAuthStore`.
+- `redis` / `store`: Added atomic `ChallengeStore::put_challenge_if_absent` (via Lua script in `RedisAuthStore` and write-locked check in `MemoryAuthStore`) plus `ScimGroupStore` and `WebAuthnCredentialStore` implementations with user-delete cascade on `MemoryAuthStore`.
+- `saml` / `webauthn` / `scim` + `axum`: Mounted HTTP Axum routes in `http_axum` for SAML 2.0 SP (`/saml/{provider}/{metadata,login,acs}` with `unbatch_saml_state` Login CSRF cookie, opaque `RelayState`, anti-open-redirect, `1 MiB` body cap, single-use `InResponseTo`, `Assertion/@ID` replay guard, and CEF audit), WebAuthn / Passkeys (`/webauthn/register/{begin,finish}`, `/webauthn/authenticate/{begin,finish}`, `/webauthn/credentials`, `/webauthn/credentials/{id}` with anti-enumeration, clone detection, ownership isolation, and last-factor lockout protection), and SCIM 2.0 (`/scim/v2/*` in `auth_routes` via `AuthHttpState::with_scim` plus standalone `scim_routes` / `mount_scim_routes`).
+- `scim`: Added defense-in-depth `admin` role verification for API tokens using the `"admin"` scope and optional `ScimConfig::required_api_token_owner_role`, plus anti-DoS group/member capacity caps across all group stores.
+
 ## [0.2.2] - 2026-12-24
 
 ### Fixed

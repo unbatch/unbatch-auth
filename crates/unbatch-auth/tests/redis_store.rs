@@ -165,6 +165,7 @@ async fn connect_rediss_returns_storage_error_without_panicking_when_no_provider
 
 #[tokio::test]
 #[ignore = "requires UNBATCH_AUTH_TEST_REDIS_URL"]
+#[expect(clippy::too_many_lines, reason = "end-to-end live Redis/Valkey store roundtrip test")]
 async fn live_redis_session_challenge_and_pubsub_invalidation() {
     use serde_json::json;
     use tokio::sync::watch;
@@ -268,6 +269,22 @@ async fn live_redis_session_challenge_and_pubsub_invalidation() {
     store.put_challenge("b:c", "a", "pending", json!({"which": 2}), now + 120).await.unwrap();
     assert_eq!(store.consume_challenge_once("c", "a:b").await.unwrap(), Some(json!({"which": 1})));
     assert_eq!(store.consume_challenge_once("b:c", "a").await.unwrap(), Some(json!({"which": 2})));
+
+    // Atomic put_challenge_if_absent (replay guard): 10 concurrent tasks -> EXACTLY 1 wins.
+    let mut pia_tasks = Vec::new();
+    for i in 0..10 {
+        let s = Arc::clone(&store);
+        pia_tasks.push(tokio::spawn(async move {
+            s.put_challenge_if_absent("replay-race", "saml_replay", "", json!({"i": i}), now + 120).await.unwrap()
+        }));
+    }
+    let mut pia_wins = 0usize;
+    for t in pia_tasks {
+        if t.await.unwrap() {
+            pia_wins += 1;
+        }
+    }
+    assert_eq!(pia_wins, 1);
 
     // purge_expired must purge revoked sessions even before their absolute TTL elapses.
     let purged = SessionStore::purge_expired(store.as_ref(), now + 35).await.unwrap();

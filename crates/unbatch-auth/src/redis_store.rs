@@ -303,6 +303,35 @@ redis.call('EXPIRE', KEYS[1], ttl)
 return 1
 ";
 
+/// Atomic Lua script: store a challenge ONLY IF no active (unexpired) challenge currently exists at `KEYS[1]`.
+///
+/// KEYS: `[challenge_key]`
+/// ARGV: `[kind, id, status, expires_at, payload_json, ttl_secs, now_unix]`
+/// Returns `1` if inserted, `0` if an active entry already exists.
+pub(crate) const LUA_PUT_CHALLENGE_IF_ABSENT: &str = r"
+if redis.call('EXISTS', KEYS[1]) == 1 then
+    local exp = tonumber(redis.call('HGET', KEYS[1], 'expires_at')) or 0
+    if exp > tonumber(ARGV[7]) then
+        return 0
+    end
+end
+local ttl = tonumber(ARGV[6])
+if not ttl or ttl < 1 then
+    ttl = 1
+end
+redis.call('DEL', KEYS[1])
+redis.call('HSET', KEYS[1],
+    'kind', ARGV[1],
+    'id', ARGV[2],
+    'status', ARGV[3],
+    'attempts', '0',
+    'expires_at', ARGV[4],
+    'payload', ARGV[5]
+)
+redis.call('EXPIRE', KEYS[1], ttl)
+return 1
+";
+
 /// Atomic Lua script: read an active unexpired challenge verifying `kind` and `id`.
 ///
 /// KEYS: `[challenge_key]`
@@ -1298,6 +1327,38 @@ impl ChallengeStore for RedisAuthStore {
         Ok(())
     }
 
+    async fn put_challenge_if_absent(
+        &self,
+        id: &str,
+        kind: &str,
+        status: &str,
+        payload: JsonValue,
+        expires_at: i64,
+    ) -> Result<bool, AuthError> {
+        let now = now_unix_secs();
+        let ttl = clamp_redis_ttl(expires_at, now);
+        let payload_json = serde_json::to_string(&payload)
+            .map_err(|e| AuthError::storage_with_source("failed to serialize challenge payload", e))?;
+        let key = format_challenge_key(&self.key_prefix, kind, id);
+
+        let mut conn = self.manager.clone();
+        let inserted: i64 = redis::cmd("EVAL")
+            .arg(LUA_PUT_CHALLENGE_IF_ABSENT)
+            .arg(1)
+            .arg(&key)
+            .arg(kind)
+            .arg(id)
+            .arg(status)
+            .arg(expires_at)
+            .arg(&payload_json)
+            .arg(ttl)
+            .arg(now)
+            .query_async(&mut conn)
+            .await
+            .map_err(map_redis_err)?;
+        Ok(inserted == 1)
+    }
+
     async fn get_challenge(&self, id: &str, kind: &str) -> Result<Option<ChallengeRecord>, AuthError> {
         let key = format_challenge_key(&self.key_prefix, kind, id);
         let now = now_unix_secs();
@@ -1446,6 +1507,11 @@ mod tests {
             LUA_PUT_CHALLENGE.contains("'kind', ARGV[1]")
                 && LUA_PUT_CHALLENGE.contains("'id', ARGV[2]")
                 && LUA_PUT_CHALLENGE.contains("ARGV[6]")
+        );
+        assert!(
+            LUA_PUT_CHALLENGE_IF_ABSENT.contains("expires_at")
+                && LUA_PUT_CHALLENGE_IF_ABSENT.contains("ARGV[7]")
+                && LUA_PUT_CHALLENGE_IF_ABSENT.contains("EXPIRE")
         );
         for script in [
             LUA_GET_CHALLENGE,

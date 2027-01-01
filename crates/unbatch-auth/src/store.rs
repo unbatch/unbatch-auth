@@ -11,6 +11,13 @@ use crate::principal::{SessionRecord, UserRecord};
 
 #[cfg(feature = "api-tokens")]
 use crate::api_tokens::{ApiTokenRecord, ApiTokenStore};
+#[cfg(feature = "webauthn")]
+use crate::providers::webauthn::{
+    CreateCredentialOutcome, DeleteCredentialOutcome, MAX_WEBAUTHN_CREDENTIALS_PER_USER_HARD, WebAuthnCredentialRecord,
+    WebAuthnCredentialStore, validate_webauthn_credential_record,
+};
+#[cfg(feature = "scim")]
+use crate::scim::{MAX_SCIM_GROUPS, ScimGroupRecord, ScimGroupStore, validate_scim_group_record};
 
 /// Default hard cardinality cap on active sessions and challenges retained by [`MemoryAuthStore`].
 pub const MAX_MEMORY_ENTRIES: usize = 10_000;
@@ -213,6 +220,28 @@ pub trait ChallengeStore: Send + Sync {
         expires_at: i64,
     ) -> Result<(), AuthError>;
 
+    /// Atomically stores a challenge ONLY IF no active (unexpired) entry already exists.
+    /// Returns `Ok(true)` if inserted, or `Ok(false)` if an active entry already exists (used for
+    /// race-free replay caches such as SAML `Assertion/@ID`).
+    ///
+    /// **Key namespacing contract:** Some backends (`PgAuthStore`, `MemoryAuthStore`) enforce
+    /// uniqueness on `id` alone while others (`RedbAuthStore`, `RedisAuthStore`) key by
+    /// `(kind, id)`. Callers MUST namespace `id` with a `kind`-specific prefix/hash (for example
+    /// `saml_replay:<sha256(provider:assertion_id)>`) so distinct kinds never collide.
+    ///
+    /// **Fail-closed default:** Returns [`AuthError::Storage`] unless overridden atomically by the
+    /// backing store, preventing silent check-then-put TOCTOU replay races on custom stores.
+    async fn put_challenge_if_absent(
+        &self,
+        _id: &str,
+        _kind: &str,
+        _status: &str,
+        _payload: Value,
+        _expires_at: i64,
+    ) -> Result<bool, AuthError> {
+        Err(AuthError::storage("ChallengeStore::put_challenge_if_absent is not implemented atomically by this store"))
+    }
+
     /// Reads an active (unexpired) challenge without consuming it.
     async fn get_challenge(&self, id: &str, kind: &str) -> Result<Option<ChallengeRecord>, AuthError>;
 
@@ -283,6 +312,10 @@ pub struct MemoryAuthStore {
     challenges: RwLock<BoundedMap<ChallengeEntry>>,
     #[cfg(feature = "api-tokens")]
     api_tokens: RwLock<HashMap<String, ApiTokenRecord>>,
+    #[cfg(feature = "scim")]
+    scim_groups: RwLock<HashMap<String, ScimGroupRecord>>,
+    #[cfg(feature = "webauthn")]
+    webauthn_credentials: RwLock<HashMap<String, WebAuthnCredentialRecord>>,
 }
 
 impl Default for MemoryAuthStore {
@@ -319,6 +352,10 @@ impl MemoryAuthStore {
             challenges: RwLock::new(BoundedMap::default()),
             #[cfg(feature = "api-tokens")]
             api_tokens: RwLock::new(HashMap::new()),
+            #[cfg(feature = "scim")]
+            scim_groups: RwLock::new(HashMap::new()),
+            #[cfg(feature = "webauthn")]
+            webauthn_credentials: RwLock::new(HashMap::new()),
         }
     }
 }
@@ -592,8 +629,23 @@ impl UserStore for MemoryAuthStore {
     }
 
     async fn delete_user(&self, user_id: &str) -> Result<bool, AuthError> {
-        let mut guard = self.users.write().map_err(|_| AuthError::storage("lock poisoned"))?;
-        Ok(guard.remove(user_id).is_some())
+        let existed = {
+            let mut guard = self.users.write().map_err(|_| AuthError::storage("lock poisoned"))?;
+            guard.remove(user_id).is_some()
+        };
+        if existed {
+            #[cfg(feature = "webauthn")]
+            if let Ok(mut creds) = self.webauthn_credentials.write() {
+                creds.retain(|_, c| c.user_id != user_id);
+            }
+            #[cfg(feature = "scim")]
+            if let Ok(mut groups) = self.scim_groups.write() {
+                for g in groups.values_mut() {
+                    g.member_user_ids.remove(user_id);
+                }
+            }
+        }
+        Ok(existed)
     }
 }
 
@@ -738,6 +790,37 @@ impl ChallengeStore for MemoryAuthStore {
             ChallengeEntry { kind: kind.to_owned(), status: status.to_owned(), attempts: 0, payload, expires_at },
         );
         Ok(())
+    }
+
+    async fn put_challenge_if_absent(
+        &self,
+        id: &str,
+        kind: &str,
+        status: &str,
+        payload: Value,
+        expires_at: i64,
+    ) -> Result<bool, AuthError> {
+        let mut guard = self.challenges.write().map_err(|_| AuthError::storage("lock poisoned"))?;
+        let now = now_unix_secs();
+        if let Some(existing) = guard.entries.get(id)
+            && existing.expires_at > now
+        {
+            return Ok(false);
+        }
+        if !guard.entries.contains_key(id) && guard.entries.len() >= self.max_entries {
+            if now.saturating_sub(guard.last_evict_unix) >= MEMORY_EVICT_THROTTLE_SECS {
+                guard.entries.retain(|_, e| e.expires_at > now);
+                guard.last_evict_unix = now;
+            }
+            if guard.entries.len() >= self.max_entries {
+                return Err(AuthError::storage("in-memory store capacity exceeded"));
+            }
+        }
+        guard.entries.insert(
+            id.to_owned(),
+            ChallengeEntry { kind: kind.to_owned(), status: status.to_owned(), attempts: 0, payload, expires_at },
+        );
+        Ok(true)
     }
 
     async fn get_challenge(&self, id: &str, kind: &str) -> Result<Option<ChallengeRecord>, AuthError> {
@@ -895,6 +978,164 @@ impl ApiTokenStore for MemoryAuthStore {
             }
         }
         Ok(count)
+    }
+}
+
+#[cfg(feature = "scim")]
+#[async_trait]
+impl ScimGroupStore for MemoryAuthStore {
+    async fn create_group(&self, group: ScimGroupRecord) -> Result<(), AuthError> {
+        validate_scim_group_record(&group)?;
+        let mut guard = self.scim_groups.write().map_err(|_| AuthError::storage("lock poisoned"))?;
+        if guard.len() >= MAX_SCIM_GROUPS {
+            return Err(AuthError::storage("scim group store capacity exceeded"));
+        }
+        if guard.contains_key(&group.id) {
+            return Err(AuthError::storage(format!("scim group id already exists: {}", group.id)));
+        }
+        let needle = group.display_name.to_lowercase();
+        if guard.values().any(|g| g.display_name.to_lowercase() == needle) {
+            return Err(AuthError::storage(format!("scim group displayName already exists: {}", group.display_name)));
+        }
+        guard.insert(group.id.clone(), group);
+        Ok(())
+    }
+
+    async fn find_group_by_id(&self, id: &str) -> Result<Option<ScimGroupRecord>, AuthError> {
+        let guard = self.scim_groups.read().map_err(|_| AuthError::storage("lock poisoned"))?;
+        Ok(guard.get(id).cloned())
+    }
+
+    async fn find_group_by_name(&self, display_name: &str) -> Result<Option<ScimGroupRecord>, AuthError> {
+        let guard = self.scim_groups.read().map_err(|_| AuthError::storage("lock poisoned"))?;
+        let needle = display_name.to_lowercase();
+        Ok(guard.values().find(|g| g.display_name.to_lowercase() == needle).cloned())
+    }
+
+    async fn list_groups(&self, offset: usize, limit: usize) -> Result<(Vec<ScimGroupRecord>, usize), AuthError> {
+        let guard = self.scim_groups.read().map_err(|_| AuthError::storage("lock poisoned"))?;
+        let mut all: Vec<ScimGroupRecord> = guard.values().cloned().collect();
+        all.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        let total = all.len();
+        let page = all.into_iter().skip(offset).take(limit).collect();
+        Ok((page, total))
+    }
+
+    async fn update_group(&self, group: ScimGroupRecord) -> Result<(), AuthError> {
+        validate_scim_group_record(&group)?;
+        let mut guard = self.scim_groups.write().map_err(|_| AuthError::storage("lock poisoned"))?;
+        if !guard.contains_key(&group.id) {
+            return Err(AuthError::storage(format!("scim group not found: {}", group.id)));
+        }
+        let needle = group.display_name.to_lowercase();
+        if guard.values().any(|g| g.id != group.id && g.display_name.to_lowercase() == needle) {
+            return Err(AuthError::storage(format!("scim group displayName already exists: {}", group.display_name)));
+        }
+        guard.insert(group.id.clone(), group);
+        Ok(())
+    }
+
+    async fn delete_group(&self, id: &str) -> Result<bool, AuthError> {
+        let mut guard = self.scim_groups.write().map_err(|_| AuthError::storage("lock poisoned"))?;
+        Ok(guard.remove(id).is_some())
+    }
+}
+
+#[cfg(feature = "webauthn")]
+#[async_trait]
+impl WebAuthnCredentialStore for MemoryAuthStore {
+    async fn create_credential(&self, cred: WebAuthnCredentialRecord) -> Result<(), AuthError> {
+        match self.create_credential_bounded(cred, MAX_WEBAUTHN_CREDENTIALS_PER_USER_HARD).await? {
+            CreateCredentialOutcome::Created => Ok(()),
+            CreateCredentialOutcome::AlreadyExists => {
+                Err(AuthError::storage("webauthn credential_id already registered"))
+            }
+            CreateCredentialOutcome::QuotaExceeded => {
+                Err(AuthError::storage("maximum WebAuthn credentials per user exceeded"))
+            }
+        }
+    }
+
+    async fn create_credential_bounded(
+        &self,
+        cred: WebAuthnCredentialRecord,
+        max_per_user: usize,
+    ) -> Result<CreateCredentialOutcome, AuthError> {
+        validate_webauthn_credential_record(&cred)?;
+        let cap = max_per_user.min(MAX_WEBAUTHN_CREDENTIALS_PER_USER_HARD);
+        let mut guard = self.webauthn_credentials.write().map_err(|_| AuthError::storage("lock poisoned"))?;
+        if guard.contains_key(&cred.credential_id_b64) {
+            return Ok(CreateCredentialOutcome::AlreadyExists);
+        }
+        let user_count = guard.values().filter(|c| c.user_id == cred.user_id).count();
+        if user_count >= cap {
+            return Ok(CreateCredentialOutcome::QuotaExceeded);
+        }
+        guard.insert(cred.credential_id_b64.clone(), cred);
+        Ok(CreateCredentialOutcome::Created)
+    }
+
+    async fn find_by_credential_id(
+        &self,
+        credential_id_b64: &str,
+    ) -> Result<Option<WebAuthnCredentialRecord>, AuthError> {
+        let guard = self.webauthn_credentials.read().map_err(|_| AuthError::storage("lock poisoned"))?;
+        Ok(guard.get(credential_id_b64).cloned())
+    }
+
+    async fn list_for_user(&self, user_id: &str) -> Result<Vec<WebAuthnCredentialRecord>, AuthError> {
+        let guard = self.webauthn_credentials.read().map_err(|_| AuthError::storage("lock poisoned"))?;
+        let mut out: Vec<WebAuthnCredentialRecord> = guard.values().filter(|c| c.user_id == user_id).cloned().collect();
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.credential_id_b64.cmp(&b.credential_id_b64)));
+        Ok(out)
+    }
+
+    async fn update_sign_count(
+        &self,
+        credential_id_b64: &str,
+        new_sign_count: u32,
+        backup_state: bool,
+        last_used_at: i64,
+    ) -> Result<bool, AuthError> {
+        let mut guard = self.webauthn_credentials.write().map_err(|_| AuthError::storage("lock poisoned"))?;
+        let Some(cred) = guard.get_mut(credential_id_b64) else {
+            return Ok(false);
+        };
+        let monotonic_ok = (new_sign_count == 0 && cred.sign_count == 0) || new_sign_count > cred.sign_count;
+        if !monotonic_ok {
+            return Ok(false);
+        }
+        cred.sign_count = new_sign_count;
+        cred.backup_state = backup_state;
+        cred.last_used_at = Some(last_used_at);
+        Ok(true)
+    }
+
+    async fn delete_credential(&self, user_id: &str, credential_id_b64: &str) -> Result<bool, AuthError> {
+        Ok(matches!(
+            self.delete_credential_if_above_min(user_id, credential_id_b64, 0).await?,
+            DeleteCredentialOutcome::Deleted
+        ))
+    }
+
+    async fn delete_credential_if_above_min(
+        &self,
+        user_id: &str,
+        credential_id_b64: &str,
+        min_remaining: usize,
+    ) -> Result<DeleteCredentialOutcome, AuthError> {
+        let mut guard = self.webauthn_credentials.write().map_err(|_| AuthError::storage("lock poisoned"))?;
+        if guard.get(credential_id_b64).is_none_or(|c| c.user_id != user_id) {
+            return Ok(DeleteCredentialOutcome::NotFound);
+        }
+        if min_remaining > 0 {
+            let owned_count = guard.values().filter(|c| c.user_id == user_id).count();
+            if owned_count <= min_remaining {
+                return Ok(DeleteCredentialOutcome::BelowMinimum);
+            }
+        }
+        guard.remove(credential_id_b64);
+        Ok(DeleteCredentialOutcome::Deleted)
     }
 }
 
@@ -1089,6 +1330,60 @@ mod tests {
             }
         }
 
+        #[async_trait]
+        impl ChallengeStore for MinimalStore {
+            async fn put_challenge(&self, _: &str, _: &str, _: &str, _: Value, _: i64) -> Result<(), AuthError> {
+                Ok(())
+            }
+            async fn get_challenge(&self, _: &str, _: &str) -> Result<Option<ChallengeRecord>, AuthError> {
+                Ok(None)
+            }
+            async fn consume_challenge_once(&self, _: &str, _: &str) -> Result<Option<Value>, AuthError> {
+                Ok(None)
+            }
+            async fn transition_challenge_status(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Value,
+            ) -> Result<bool, AuthError> {
+                Ok(false)
+            }
+            async fn increment_challenge_attempts(
+                &self,
+                _: &str,
+                _: &str,
+                _: u32,
+            ) -> Result<Option<(Value, u32)>, AuthError> {
+                Ok(None)
+            }
+            async fn purge_expired(&self, _: i64) -> Result<u64, AuthError> {
+                Ok(0)
+            }
+        }
+
+        #[cfg(feature = "webauthn")]
+        #[async_trait]
+        impl WebAuthnCredentialStore for MinimalStore {
+            async fn create_credential(&self, _: WebAuthnCredentialRecord) -> Result<(), AuthError> {
+                Ok(())
+            }
+            async fn find_by_credential_id(&self, _: &str) -> Result<Option<WebAuthnCredentialRecord>, AuthError> {
+                Ok(None)
+            }
+            async fn list_for_user(&self, _: &str) -> Result<Vec<WebAuthnCredentialRecord>, AuthError> {
+                Ok(Vec::new())
+            }
+            async fn update_sign_count(&self, _: &str, _: u32, _: bool, _: i64) -> Result<bool, AuthError> {
+                Ok(false)
+            }
+            async fn delete_credential(&self, _: &str, _: &str) -> Result<bool, AuthError> {
+                Ok(false)
+            }
+        }
+
         let s = MinimalStore;
         assert!(matches!(
             s.update_password_and_clear_must_change("u1", "h".into()).await,
@@ -1097,6 +1392,28 @@ mod tests {
         assert!(matches!(s.has_user_with_role("admin").await, Err(AuthError::Storage { .. })));
         assert!(matches!(s.clear_totp("u1").await, Err(AuthError::Storage { .. })));
         assert!(matches!(s.revoke_other_user_sessions("u1", "s1", 100).await, Err(AuthError::Storage { .. })));
+        assert!(matches!(
+            s.put_challenge_if_absent("k1", "saml_replay", "", serde_json::json!({}), 100).await,
+            Err(AuthError::Storage { .. })
+        ));
+        #[cfg(feature = "webauthn")]
+        {
+            let dummy_rec = WebAuthnCredentialRecord::new(
+                "cid",
+                "u1",
+                None,
+                vec![1, 2, 3],
+                crate::providers::webauthn::CoseAlgorithm::Es256,
+                0,
+                false,
+                false,
+                vec![],
+                100,
+                None,
+            );
+            assert!(matches!(s.create_credential_bounded(dummy_rec, 10).await, Err(AuthError::Storage { .. })));
+            assert!(matches!(s.delete_credential_if_above_min("u1", "cid", 1).await, Err(AuthError::Storage { .. })));
+        }
     }
 
     #[tokio::test]
@@ -1154,5 +1471,95 @@ mod tests {
         assert!(store.revoke_session("s2", now_unix_secs()).await.unwrap());
         store.create_session(mk_session("s4", now + 600)).await.unwrap();
         assert!(store.find_by_token_hash("hash-s4").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn memory_store_put_challenge_if_absent_and_scim_webauthn_cascade() {
+        let store = std::sync::Arc::new(MemoryAuthStore::new());
+        let now = now_unix_secs();
+
+        // Concurrent put_challenge_if_absent race: 10 tasks race -> EXACTLY 1 wins.
+        let mut handles = Vec::new();
+        for i in 0..10 {
+            let s = std::sync::Arc::clone(&store);
+            handles.push(tokio::spawn(async move {
+                s.put_challenge_if_absent("replay-1", "saml_replay", "", serde_json::json!({"i": i}), now + 300)
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut wins = 0usize;
+        for h in handles {
+            if h.await.unwrap() {
+                wins += 1;
+            }
+        }
+        assert_eq!(wins, 1, "put_challenge_if_absent must permit exactly 1 concurrent winner");
+
+        // Expired entry can be overwritten by put_challenge_if_absent.
+        store.put_challenge("replay-exp", "saml_replay", "", serde_json::json!({}), now - 5).await.unwrap();
+        assert!(
+            store
+                .put_challenge_if_absent("replay-exp", "saml_replay", "", serde_json::json!({"fresh": true}), now + 60)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .put_challenge_if_absent("replay-exp", "saml_replay", "", serde_json::json!({"dup": true}), now + 60)
+                .await
+                .unwrap()
+        );
+
+        let u1 = UserRecord::new("u-casc", "cascade_user", now);
+        store.create_user(u1).await.unwrap();
+
+        #[cfg(feature = "scim")]
+        {
+            use crate::scim::{ScimGroupRecord, ScimGroupStore};
+            let mut g = ScimGroupRecord::new("g-casc", "Analysts", now);
+            g.member_user_ids.insert("u-casc".to_owned());
+            store.create_group(g).await.unwrap();
+            assert_eq!(store.find_group_by_name("ANALYSTS").await.unwrap().unwrap().id, "g-casc");
+        }
+
+        #[cfg(feature = "webauthn")]
+        {
+            use crate::providers::webauthn::{CoseAlgorithm, WebAuthnCredentialRecord, WebAuthnCredentialStore};
+            let cred = WebAuthnCredentialRecord::new(
+                "cred-casc",
+                "u-casc",
+                Some("Key".to_owned()),
+                vec![0xA1, 0x01, 0x02],
+                CoseAlgorithm::Es256,
+                1,
+                false,
+                false,
+                vec!["usb".to_owned()],
+                now,
+                None,
+            );
+            store.create_credential(cred).await.unwrap();
+            assert!(!store.update_sign_count("cred-casc", 1, false, now + 1).await.unwrap());
+            assert!(store.update_sign_count("cred-casc", 2, false, now + 2).await.unwrap());
+        }
+
+        assert!(store.delete_user("u-casc").await.unwrap());
+
+        #[cfg(feature = "scim")]
+        {
+            use crate::scim::ScimGroupStore;
+            let g_after = store.find_group_by_id("g-casc").await.unwrap().unwrap();
+            assert!(g_after.member_user_ids.is_empty(), "delete_user must cascade SCIM group membership");
+        }
+
+        #[cfg(feature = "webauthn")]
+        {
+            use crate::providers::webauthn::WebAuthnCredentialStore;
+            assert!(
+                store.find_by_credential_id("cred-casc").await.unwrap().is_none(),
+                "delete_user must cascade WebAuthn credentials"
+            );
+        }
     }
 }

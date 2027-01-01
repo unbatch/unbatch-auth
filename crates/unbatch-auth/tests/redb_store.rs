@@ -15,6 +15,12 @@ use uuid::Uuid;
 
 #[cfg(feature = "api-tokens")]
 use unbatch_auth::api_tokens::{ApiTokenRecord, ApiTokenStore};
+#[cfg(feature = "webauthn")]
+use unbatch_auth::providers::webauthn::{
+    CoseAlgorithm, CreateCredentialOutcome, DeleteCredentialOutcome, WebAuthnCredentialRecord, WebAuthnCredentialStore,
+};
+#[cfg(feature = "scim")]
+use unbatch_auth::scim::{MAX_SCIM_GROUP_MEMBERS, ScimGroupRecord, ScimGroupStore};
 
 struct TempDbFile {
     path: PathBuf,
@@ -328,6 +334,212 @@ async fn run_challenge_store_suite(store: &Arc<RedbAuthStore>) {
     assert!(store.consume_challenge_once("ch-exp", "mfa").await.unwrap().is_none());
     store.put_challenge("ch-exp-2", "mfa", "", json!({}), now - 5).await.unwrap();
     assert_eq!(ChallengeStore::purge_expired(store.as_ref(), now).await.unwrap(), 1);
+
+    // 5. Atomic put_challenge_if_absent: 10 parallel tasks race -> EXACTLY 1 wins; expired entry can be replaced.
+    let mut pia_handles = Vec::new();
+    for i in 0..10 {
+        let s = Arc::clone(store);
+        pia_handles.push(tokio::spawn(async move {
+            s.put_challenge_if_absent("replay-race", "saml_replay", "", json!({"winner": i}), now + 300).await.unwrap()
+        }));
+    }
+    let mut pia_wins = 0usize;
+    for h in pia_handles {
+        if h.await.unwrap() {
+            pia_wins += 1;
+        }
+    }
+    assert_eq!(pia_wins, 1, "put_challenge_if_absent must allow exactly 1 concurrent winner");
+
+    store.put_challenge("replay-expired", "saml_replay", "", json!({}), now - 5).await.unwrap();
+    assert!(
+        store.put_challenge_if_absent("replay-expired", "saml_replay", "", json!({"v": 2}), now + 120).await.unwrap()
+    );
+    assert!(
+        !store.put_challenge_if_absent("replay-expired", "saml_replay", "", json!({"v": 3}), now + 120).await.unwrap()
+    );
+}
+
+#[cfg(feature = "scim")]
+async fn run_scim_group_store_suite(store: &RedbAuthStore) {
+    let now = now_unix_secs();
+
+    let mut g1 = ScimGroupRecord::new("grp-1", "Engineering", now);
+    g1.external_id = Some("ext-eng".into());
+    g1.member_user_ids.insert("u-1".into());
+    store.create_group(g1.clone()).await.unwrap();
+
+    // Duplicate ID and case-insensitive displayName collisions rejected.
+    assert!(store.create_group(ScimGroupRecord::new("grp-1", "Other", now)).await.is_err());
+    assert!(store.create_group(ScimGroupRecord::new("grp-dup", "eNgInEeRiNg", now)).await.is_err());
+
+    assert_eq!(store.find_group_by_id("grp-1").await.unwrap().unwrap().display_name, "Engineering");
+    assert_eq!(store.find_group_by_name("ENGINEERING").await.unwrap().unwrap().id, "grp-1");
+
+    // Anti-DoS member cap & validation rejected cleanly.
+    let mut oversized = ScimGroupRecord::new("grp-huge", "Huge", now);
+    for i in 0..=MAX_SCIM_GROUP_MEMBERS {
+        oversized.member_user_ids.insert(format!("member-{i}"));
+    }
+    assert!(store.create_group(oversized).await.is_err());
+    assert!(store.create_group(ScimGroupRecord::new("", "NoId", now)).await.is_err());
+    assert!(store.create_group(ScimGroupRecord::new("grp-blank", "   ", now)).await.is_err());
+
+    // Deterministic (created_at, id) pagination.
+    let g0 = ScimGroupRecord::new("grp-0", "Analysts", now);
+    let g2 = ScimGroupRecord::new("grp-2", "Operations", now + 10);
+    store.create_group(g0).await.unwrap();
+    store.create_group(g2).await.unwrap();
+    let (p1, tot1) = store.list_groups(0, 2).await.unwrap();
+    assert_eq!(tot1, 3);
+    let ids1: Vec<&str> = p1.iter().map(|g| g.id.as_str()).collect();
+    assert_eq!(ids1, vec!["grp-0", "grp-1"]);
+    let (p2, tot2) = store.list_groups(2, 2).await.unwrap();
+    assert_eq!(tot2, 3);
+    assert_eq!(p2[0].id, "grp-2");
+
+    // Rename maintains case-insensitive index cleanly and prevents colliding with existing group.
+    let mut renamed = store.find_group_by_id("grp-1").await.unwrap().unwrap();
+    renamed.display_name = "Analysts".into();
+    assert!(store.update_group(renamed.clone()).await.is_err());
+    renamed.display_name = "Platform".into();
+    renamed.member_user_ids.insert("u-0".into());
+    store.update_group(renamed).await.unwrap();
+    assert!(store.find_group_by_name("engineering").await.unwrap().is_none());
+    assert_eq!(store.find_group_by_name("PLATFORM").await.unwrap().unwrap().id, "grp-1");
+
+    // Delete cleans name index so displayName can be reused.
+    assert!(store.delete_group("grp-2").await.unwrap());
+    assert!(!store.delete_group("grp-2").await.unwrap());
+    assert!(store.find_group_by_name("operations").await.unwrap().is_none());
+    store.create_group(ScimGroupRecord::new("grp-2-reborn", "Operations", now + 20)).await.unwrap();
+
+    // Deleting a user cascades membership removal across SCIM groups.
+    let casc_user = UserRecord::new("u-scim-casc", "scim_casc", now);
+    store.create_user(casc_user).await.unwrap();
+    let mut g_casc = store.find_group_by_id("grp-1").await.unwrap().unwrap();
+    g_casc.member_user_ids.insert("u-scim-casc".into());
+    store.update_group(g_casc).await.unwrap();
+    assert!(store.find_group_by_id("grp-1").await.unwrap().unwrap().member_user_ids.contains("u-scim-casc"));
+    assert!(store.delete_user("u-scim-casc").await.unwrap());
+    assert!(!store.find_group_by_id("grp-1").await.unwrap().unwrap().member_user_ids.contains("u-scim-casc"));
+}
+
+#[cfg(feature = "webauthn")]
+async fn run_webauthn_store_suite(store: &Arc<RedbAuthStore>) {
+    let now = now_unix_secs();
+    let mk_cred = |cid: &str, uid: &str, count: u32, ts: i64| {
+        WebAuthnCredentialRecord::new(
+            cid,
+            uid,
+            Some(format!("Key {cid}")),
+            vec![0xA1, 0x01, 0x02],
+            CoseAlgorithm::Es256,
+            count,
+            false,
+            false,
+            vec!["usb".into()],
+            ts,
+            None,
+        )
+    };
+
+    // Validation rejections (anti-DoS empty/oversized fields).
+    assert!(store.create_credential(mk_cred("", "u-1", 0, now)).await.is_err());
+    let mut bad_pk = mk_cred("cred-bad", "u-1", 0, now);
+    bad_pk.cose_public_key_cbor = vec![0xAA; 70_000];
+    assert!(store.create_credential(bad_pk).await.is_err());
+
+    // Create + global credential_id uniqueness across different users.
+    store.create_credential(mk_cred("cred-a", "u-1", 0, now)).await.unwrap();
+    assert!(store.create_credential(mk_cred("cred-a", "u-2-new", 0, now)).await.is_err());
+    store.create_credential(mk_cred("cred-b", "u-1", 5, now + 1)).await.unwrap();
+    store.create_credential(mk_cred("cred-c", "u-0", 0, now)).await.unwrap();
+
+    // User isolation & deterministic ordering in list_for_user.
+    let u1_creds: Vec<String> =
+        store.list_for_user("u-1").await.unwrap().into_iter().map(|c| c.credential_id_b64).collect();
+    assert_eq!(u1_creds, vec!["cred-a", "cred-b"]);
+    let u0_creds: Vec<String> =
+        store.list_for_user("u-0").await.unwrap().into_iter().map(|c| c.credential_id_b64).collect();
+    assert_eq!(u0_creds, vec!["cred-c"]);
+
+    // Monotonic sign_count transitions (including 0->0, 0->5, regression rejection, and u32::MAX).
+    assert!(store.update_sign_count("cred-a", 0, false, now + 10).await.unwrap());
+    assert!(store.update_sign_count("cred-a", 5, false, now + 11).await.unwrap());
+    assert!(!store.update_sign_count("cred-a", 5, false, now + 12).await.unwrap());
+    assert!(!store.update_sign_count("cred-a", 4, false, now + 13).await.unwrap());
+    assert!(!store.update_sign_count("cred-a", 0, false, now + 14).await.unwrap());
+    assert!(store.update_sign_count("cred-a", u32::MAX, true, now + 15).await.unwrap());
+    let updated_a = store.find_by_credential_id("cred-a").await.unwrap().unwrap();
+    assert_eq!(updated_a.sign_count, u32::MAX);
+    assert!(updated_a.backup_state);
+    assert_eq!(updated_a.last_used_at, Some(now + 15));
+
+    // Concurrent sign_count race: 10 parallel tasks race to advance cred-b from 5 -> 6 -> EXACTLY 1 wins!
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let s = Arc::clone(store);
+        handles.push(tokio::spawn(async move { s.update_sign_count("cred-b", 6, false, now + 20).await.unwrap() }));
+    }
+    let mut wins = 0usize;
+    for h in handles {
+        if h.await.unwrap() {
+            wins += 1;
+        }
+    }
+    assert_eq!(wins, 1, "concurrent monotonic update_sign_count must allow exactly 1 winner");
+
+    // Cross-user delete fails closed and preserves credential; owner delete succeeds once.
+    assert!(!store.delete_credential("u-0", "cred-b").await.unwrap());
+    assert!(store.find_by_credential_id("cred-b").await.unwrap().is_some());
+    assert!(store.delete_credential("u-1", "cred-b").await.unwrap());
+    assert!(!store.delete_credential("u-1", "cred-b").await.unwrap());
+    assert!(store.find_by_credential_id("cred-b").await.unwrap().is_none());
+
+    // delete_user cascades WebAuthn credentials.
+    let wa_user = UserRecord::new("u-wa-casc", "wa_casc", now);
+    store.create_user(wa_user).await.unwrap();
+    store.create_credential(mk_cred("cred-casc-wa", "u-wa-casc", 1, now)).await.unwrap();
+    assert!(store.delete_user("u-wa-casc").await.unwrap());
+    assert!(store.find_by_credential_id("cred-casc-wa").await.unwrap().is_none());
+    assert_eq!(store.list_for_user("u-wa-casc").await.unwrap().len(), 0);
+
+    // Concurrent create_credential_bounded quota race (8 tasks race with max_per_user=2 -> EXACTLY 2 Created).
+    let mut quota_handles = Vec::new();
+    for i in 0..8 {
+        let s = Arc::clone(store);
+        let rec = mk_cred(&format!("cred-quota-{i}"), "u-quota-race", 0, now + i);
+        quota_handles.push(tokio::spawn(async move { s.create_credential_bounded(rec, 2).await.unwrap() }));
+    }
+    let mut created_n = 0usize;
+    let mut quota_n = 0usize;
+    for h in quota_handles {
+        match h.await.unwrap() {
+            CreateCredentialOutcome::Created => created_n += 1,
+            CreateCredentialOutcome::QuotaExceeded => quota_n += 1,
+            CreateCredentialOutcome::AlreadyExists => {}
+        }
+    }
+    assert_eq!(created_n, 2, "concurrent create_credential_bounded must strictly enforce max_per_user=2");
+    assert_eq!(quota_n, 6);
+    assert_eq!(store.list_for_user("u-quota-race").await.unwrap().len(), 2);
+
+    // Concurrent delete_credential_if_above_min race (2 keys, min_remaining=1 -> EXACTLY 1 Deleted, 1 BelowMinimum).
+    let surviving: Vec<String> =
+        store.list_for_user("u-quota-race").await.unwrap().into_iter().map(|c| c.credential_id_b64).collect();
+    let s1 = Arc::clone(store);
+    let s2 = Arc::clone(store);
+    let k1 = surviving[0].clone();
+    let k2 = surviving[1].clone();
+    let (r1, r2) = tokio::join!(
+        tokio::spawn(async move { s1.delete_credential_if_above_min("u-quota-race", &k1, 1).await.unwrap() }),
+        tokio::spawn(async move { s2.delete_credential_if_above_min("u-quota-race", &k2, 1).await.unwrap() }),
+    );
+    let outcomes = [r1.unwrap(), r2.unwrap()];
+    assert_eq!(outcomes.iter().filter(|&&o| o == DeleteCredentialOutcome::Deleted).count(), 1);
+    assert_eq!(outcomes.iter().filter(|&&o| o == DeleteCredentialOutcome::BelowMinimum).count(), 1);
+    assert_eq!(store.list_for_user("u-quota-race").await.unwrap().len(), 1);
 }
 
 #[cfg(feature = "api-tokens")]
@@ -375,6 +587,10 @@ async fn redb_in_memory_full_contract_suite() {
     run_challenge_store_suite(&store).await;
     #[cfg(feature = "api-tokens")]
     run_api_token_store_suite(&store).await;
+    #[cfg(feature = "scim")]
+    run_scim_group_store_suite(&store).await;
+    #[cfg(feature = "webauthn")]
+    run_webauthn_store_suite(&store).await;
 
     // AuditSink + read_audit_events ordering & limit.
     for i in 0..4 {
@@ -400,6 +616,10 @@ async fn redb_on_disk_persists_all_tables_across_close_and_reopen() {
         run_challenge_store_suite(&store).await;
         #[cfg(feature = "api-tokens")]
         run_api_token_store_suite(&store).await;
+        #[cfg(feature = "scim")]
+        run_scim_group_store_suite(&store).await;
+        #[cfg(feature = "webauthn")]
+        run_webauthn_store_suite(&store).await;
 
         let active_sess = make_session("s-persist", "tok-persist", "u-1", now, now + 600, now + 3_600);
         store.create_session(active_sess).await.unwrap();
@@ -417,6 +637,14 @@ async fn redb_on_disk_persists_all_tables_across_close_and_reopen() {
     assert_eq!(reopened.get_challenge("ch-1", "qr").await.unwrap().unwrap().status, "signed");
     #[cfg(feature = "api-tokens")]
     assert_eq!(reopened.find_api_token_by_hash("hash-at-2").await.unwrap().unwrap().revoked_at, Some(1_200));
+    #[cfg(feature = "scim")]
+    assert_eq!(reopened.find_group_by_name("platform").await.unwrap().unwrap().id, "grp-1");
+    #[cfg(feature = "webauthn")]
+    {
+        let persisted_cred = reopened.find_by_credential_id("cred-a").await.unwrap().unwrap();
+        assert_eq!(persisted_cred.user_id, "u-1");
+        assert_eq!(persisted_cred.sign_count, u32::MAX);
+    }
 
     let events = reopened.read_audit_events(10).await.unwrap();
     assert_eq!(events.len(), 1);

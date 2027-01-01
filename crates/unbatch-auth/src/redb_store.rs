@@ -10,6 +10,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+#[cfg(feature = "scim")]
+use redb::ReadableTableMetadata;
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,6 +22,13 @@ use crate::audit::{AuditEvent, AuditSink};
 use crate::crypto::now_unix_secs;
 use crate::error::AuthError;
 use crate::principal::{SessionRecord, UserRecord};
+#[cfg(feature = "webauthn")]
+use crate::providers::webauthn::{
+    CreateCredentialOutcome, DeleteCredentialOutcome, MAX_WEBAUTHN_CREDENTIALS_PER_USER_HARD, WebAuthnCredentialRecord,
+    WebAuthnCredentialStore, validate_webauthn_credential_record,
+};
+#[cfg(feature = "scim")]
+use crate::scim::{MAX_SCIM_GROUPS, ScimGroupRecord, ScimGroupStore, validate_scim_group_record};
 use crate::store::{ChallengeRecord, ChallengeStore, SessionStore, UserStore};
 
 const USERS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("users");
@@ -35,6 +44,17 @@ const CHALLENGES_TABLE: TableDefinition<(&str, &str), &[u8]> = TableDefinition::
 const API_TOKENS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("api_tokens");
 #[cfg(feature = "api-tokens")]
 const API_TOKENS_BY_HASH_TABLE: TableDefinition<&str, &str> = TableDefinition::new("api_tokens_by_hash");
+
+#[cfg(feature = "scim")]
+const SCIM_GROUPS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("scim_groups");
+#[cfg(feature = "scim")]
+const SCIM_GROUPS_BY_NAME_TABLE: TableDefinition<&str, &str> = TableDefinition::new("scim_groups_by_name");
+
+#[cfg(feature = "webauthn")]
+const WEBAUTHN_CREDENTIALS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("webauthn_credentials");
+#[cfg(feature = "webauthn")]
+const WEBAUTHN_CREDENTIALS_BY_USER_TABLE: TableDefinition<(&str, &str), ()> =
+    TableDefinition::new("webauthn_credentials_by_user");
 
 const AUDIT_LOG_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("audit_log");
 
@@ -194,6 +214,16 @@ fn init_tables(db: &Database) -> Result<(), AuthError> {
         {
             let _ = write_tx.open_table(API_TOKENS_TABLE).map_err(map_table_err)?;
             let _ = write_tx.open_table(API_TOKENS_BY_HASH_TABLE).map_err(map_table_err)?;
+        }
+        #[cfg(feature = "scim")]
+        {
+            let _ = write_tx.open_table(SCIM_GROUPS_TABLE).map_err(map_table_err)?;
+            let _ = write_tx.open_table(SCIM_GROUPS_BY_NAME_TABLE).map_err(map_table_err)?;
+        }
+        #[cfg(feature = "webauthn")]
+        {
+            let _ = write_tx.open_table(WEBAUTHN_CREDENTIALS_TABLE).map_err(map_table_err)?;
+            let _ = write_tx.open_table(WEBAUTHN_CREDENTIALS_BY_USER_TABLE).map_err(map_table_err)?;
         }
         let _ = write_tx.open_table(AUDIT_LOG_TABLE).map_err(map_table_err)?;
     }
@@ -822,6 +852,43 @@ impl UserStore for RedbAuthStore {
                         by_ext.remove(pair).map_err(map_storage_err)?;
                     }
                 }
+
+                #[cfg(feature = "webauthn")]
+                {
+                    let mut creds = write_tx.open_table(WEBAUTHN_CREDENTIALS_TABLE).map_err(map_table_err)?;
+                    let mut by_user = write_tx.open_table(WEBAUTHN_CREDENTIALS_BY_USER_TABLE).map_err(map_table_err)?;
+                    let mut owned_ids = Vec::new();
+                    for entry in by_user.range((user_id.as_str(), "")..).map_err(map_storage_err)? {
+                        let (k, _) = entry.map_err(map_storage_err)?;
+                        let (uid, cid) = k.value();
+                        if uid != user_id {
+                            break;
+                        }
+                        owned_ids.push(cid.to_owned());
+                    }
+                    for cid in owned_ids {
+                        by_user.remove((user_id.as_str(), cid.as_str())).map_err(map_storage_err)?;
+                        creds.remove(cid.as_str()).map_err(map_storage_err)?;
+                    }
+                }
+
+                #[cfg(feature = "scim")]
+                {
+                    let mut groups = write_tx.open_table(SCIM_GROUPS_TABLE).map_err(map_table_err)?;
+                    let mut updated_groups = Vec::new();
+                    for entry in groups.iter().map_err(map_storage_err)? {
+                        let (_, val) = entry.map_err(map_storage_err)?;
+                        let mut grp: ScimGroupRecord = deserialize_json("corrupt scim group record", val.value())?;
+                        if grp.member_user_ids.remove(&user_id) {
+                            grp.updated_at = now_unix_secs();
+                            let serialized = serialize_json("scim group record", &grp)?;
+                            updated_groups.push((grp.id, serialized));
+                        }
+                    }
+                    for (gid, serialized) in updated_groups {
+                        groups.insert(gid.as_str(), serialized.as_slice()).map_err(map_storage_err)?;
+                    }
+                }
                 true
             };
             if deleted {
@@ -1090,6 +1157,46 @@ impl ChallengeStore for RedbAuthStore {
             }
             write_tx.commit().map_err(map_commit_err)?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn put_challenge_if_absent(
+        &self,
+        id: &str,
+        kind: &str,
+        status: &str,
+        payload: Value,
+        expires_at: i64,
+    ) -> Result<bool, AuthError> {
+        let kind = kind.to_owned();
+        let id = id.to_owned();
+        let entry = StoredChallenge { status: status.to_owned(), attempts: 0, payload, expires_at };
+        self.run_blocking(move |db| {
+            let write_tx = db.begin_write().map_err(map_tx_err)?;
+            let inserted = {
+                let mut table = write_tx.open_table(CHALLENGES_TABLE).map_err(map_table_err)?;
+                let existing =
+                    table.get((kind.as_str(), id.as_str())).map_err(map_storage_err)?.map(|g| g.value().to_vec());
+                if let Some(raw) = existing {
+                    let cur: StoredChallenge = deserialize_json("corrupt challenge record", &raw)?;
+                    if cur.expires_at > now_unix_secs() {
+                        false
+                    } else {
+                        let bytes = serialize_json("challenge record", &entry)?;
+                        table.insert((kind.as_str(), id.as_str()), bytes.as_slice()).map_err(map_storage_err)?;
+                        true
+                    }
+                } else {
+                    let bytes = serialize_json("challenge record", &entry)?;
+                    table.insert((kind.as_str(), id.as_str()), bytes.as_slice()).map_err(map_storage_err)?;
+                    true
+                }
+            };
+            if inserted {
+                write_tx.commit().map_err(map_commit_err)?;
+            }
+            Ok(inserted)
         })
         .await
     }
@@ -1411,6 +1518,365 @@ impl ApiTokenStore for RedbAuthStore {
                 write_tx.commit().map_err(map_commit_err)?;
             }
             Ok(count)
+        })
+        .await
+    }
+}
+
+#[cfg(feature = "scim")]
+#[async_trait]
+impl ScimGroupStore for RedbAuthStore {
+    async fn create_group(&self, group: ScimGroupRecord) -> Result<(), AuthError> {
+        validate_scim_group_record(&group)?;
+        self.run_blocking(move |db| {
+            let write_tx = db.begin_write().map_err(map_tx_err)?;
+            {
+                let mut groups = write_tx.open_table(SCIM_GROUPS_TABLE).map_err(map_table_err)?;
+                let mut by_name = write_tx.open_table(SCIM_GROUPS_BY_NAME_TABLE).map_err(map_table_err)?;
+
+                let max_groups = u64::try_from(MAX_SCIM_GROUPS).unwrap_or(u64::MAX);
+                if groups.len().map_err(map_storage_err)? >= max_groups {
+                    return Err(AuthError::storage("scim group store capacity exceeded"));
+                }
+                if groups.get(group.id.as_str()).map_err(map_storage_err)?.is_some() {
+                    return Err(AuthError::storage(format!("scim group id already exists: {}", group.id)));
+                }
+                let lower = group.display_name.to_lowercase();
+                if by_name.get(lower.as_str()).map_err(map_storage_err)?.is_some() {
+                    return Err(AuthError::storage(format!(
+                        "scim group displayName already exists: {}",
+                        group.display_name
+                    )));
+                }
+                let bytes = serialize_json("scim group record", &group)?;
+                groups.insert(group.id.as_str(), bytes.as_slice()).map_err(map_storage_err)?;
+                by_name.insert(lower.as_str(), group.id.as_str()).map_err(map_storage_err)?;
+            }
+            write_tx.commit().map_err(map_commit_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn find_group_by_id(&self, id: &str) -> Result<Option<ScimGroupRecord>, AuthError> {
+        let id = id.to_owned();
+        self.run_blocking(move |db| {
+            let read_tx = db.begin_read().map_err(map_tx_err)?;
+            let groups = read_tx.open_table(SCIM_GROUPS_TABLE).map_err(map_table_err)?;
+            let Some(guard) = groups.get(id.as_str()).map_err(map_storage_err)? else {
+                return Ok(None);
+            };
+            deserialize_json("corrupt scim group record", guard.value()).map(Some)
+        })
+        .await
+    }
+
+    async fn find_group_by_name(&self, display_name: &str) -> Result<Option<ScimGroupRecord>, AuthError> {
+        let lower = display_name.to_lowercase();
+        self.run_blocking(move |db| {
+            let read_tx = db.begin_read().map_err(map_tx_err)?;
+            let by_name = read_tx.open_table(SCIM_GROUPS_BY_NAME_TABLE).map_err(map_table_err)?;
+            let Some(gid_guard) = by_name.get(lower.as_str()).map_err(map_storage_err)? else {
+                return Ok(None);
+            };
+            let groups = read_tx.open_table(SCIM_GROUPS_TABLE).map_err(map_table_err)?;
+            let Some(grp_guard) = groups.get(gid_guard.value()).map_err(map_storage_err)? else {
+                return Ok(None);
+            };
+            deserialize_json("corrupt scim group record", grp_guard.value()).map(Some)
+        })
+        .await
+    }
+
+    async fn list_groups(&self, offset: usize, limit: usize) -> Result<(Vec<ScimGroupRecord>, usize), AuthError> {
+        self.run_blocking(move |db| {
+            let read_tx = db.begin_read().map_err(map_tx_err)?;
+            let groups = read_tx.open_table(SCIM_GROUPS_TABLE).map_err(map_table_err)?;
+            let mut all = Vec::new();
+            for entry in groups.iter().map_err(map_storage_err)? {
+                let (_, val) = entry.map_err(map_storage_err)?;
+                let grp: ScimGroupRecord = deserialize_json("corrupt scim group record", val.value())?;
+                all.push(grp);
+            }
+            all.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+            let total = all.len();
+            let page = all.into_iter().skip(offset).take(limit).collect();
+            Ok((page, total))
+        })
+        .await
+    }
+
+    async fn update_group(&self, group: ScimGroupRecord) -> Result<(), AuthError> {
+        validate_scim_group_record(&group)?;
+        self.run_blocking(move |db| {
+            let write_tx = db.begin_write().map_err(map_tx_err)?;
+            {
+                let mut groups = write_tx.open_table(SCIM_GROUPS_TABLE).map_err(map_table_err)?;
+                let mut by_name = write_tx.open_table(SCIM_GROUPS_BY_NAME_TABLE).map_err(map_table_err)?;
+
+                let existing_bytes =
+                    groups.get(group.id.as_str()).map_err(map_storage_err)?.map(|g| g.value().to_vec());
+                let Some(raw) = existing_bytes else {
+                    return Err(AuthError::storage(format!("scim group not found: {}", group.id)));
+                };
+                let old: ScimGroupRecord = deserialize_json("corrupt scim group record", &raw)?;
+
+                let old_lower = old.display_name.to_lowercase();
+                let new_lower = group.display_name.to_lowercase();
+                if let Some(existing_id) = by_name.get(new_lower.as_str()).map_err(map_storage_err)?
+                    && existing_id.value() != group.id
+                {
+                    return Err(AuthError::storage(format!(
+                        "scim group displayName already exists: {}",
+                        group.display_name
+                    )));
+                }
+                if old_lower != new_lower {
+                    let remove_old = by_name
+                        .get(old_lower.as_str())
+                        .map_err(map_storage_err)?
+                        .is_some_and(|v| v.value() == group.id);
+                    if remove_old {
+                        by_name.remove(old_lower.as_str()).map_err(map_storage_err)?;
+                    }
+                    by_name.insert(new_lower.as_str(), group.id.as_str()).map_err(map_storage_err)?;
+                }
+
+                let bytes = serialize_json("scim group record", &group)?;
+                groups.insert(group.id.as_str(), bytes.as_slice()).map_err(map_storage_err)?;
+            }
+            write_tx.commit().map_err(map_commit_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn delete_group(&self, id: &str) -> Result<bool, AuthError> {
+        let id = id.to_owned();
+        self.run_blocking(move |db| {
+            let write_tx = db.begin_write().map_err(map_tx_err)?;
+            let deleted = {
+                let mut groups = write_tx.open_table(SCIM_GROUPS_TABLE).map_err(map_table_err)?;
+                let mut by_name = write_tx.open_table(SCIM_GROUPS_BY_NAME_TABLE).map_err(map_table_err)?;
+
+                let removed = groups.remove(id.as_str()).map_err(map_storage_err)?.map(|g| g.value().to_vec());
+                let Some(bytes) = removed else {
+                    return Ok(false);
+                };
+                let old: ScimGroupRecord = deserialize_json("corrupt scim group record", &bytes)?;
+                let lower = old.display_name.to_lowercase();
+                let remove_idx = by_name.get(lower.as_str()).map_err(map_storage_err)?.is_some_and(|v| v.value() == id);
+                if remove_idx {
+                    by_name.remove(lower.as_str()).map_err(map_storage_err)?;
+                }
+                true
+            };
+            if deleted {
+                write_tx.commit().map_err(map_commit_err)?;
+            }
+            Ok(deleted)
+        })
+        .await
+    }
+}
+
+#[cfg(feature = "webauthn")]
+#[async_trait]
+impl WebAuthnCredentialStore for RedbAuthStore {
+    async fn create_credential(&self, cred: WebAuthnCredentialRecord) -> Result<(), AuthError> {
+        match self.create_credential_bounded(cred, MAX_WEBAUTHN_CREDENTIALS_PER_USER_HARD).await? {
+            CreateCredentialOutcome::Created => Ok(()),
+            CreateCredentialOutcome::AlreadyExists => {
+                Err(AuthError::storage("webauthn credential_id already registered"))
+            }
+            CreateCredentialOutcome::QuotaExceeded => {
+                Err(AuthError::storage("maximum WebAuthn credentials per user exceeded"))
+            }
+        }
+    }
+
+    async fn create_credential_bounded(
+        &self,
+        cred: WebAuthnCredentialRecord,
+        max_per_user: usize,
+    ) -> Result<CreateCredentialOutcome, AuthError> {
+        validate_webauthn_credential_record(&cred)?;
+        let cap = max_per_user.min(MAX_WEBAUTHN_CREDENTIALS_PER_USER_HARD);
+        self.run_blocking(move |db| {
+            let write_tx = db.begin_write().map_err(map_tx_err)?;
+            let outcome = {
+                let mut creds = write_tx.open_table(WEBAUTHN_CREDENTIALS_TABLE).map_err(map_table_err)?;
+                let mut by_user = write_tx.open_table(WEBAUTHN_CREDENTIALS_BY_USER_TABLE).map_err(map_table_err)?;
+
+                if creds.get(cred.credential_id_b64.as_str()).map_err(map_storage_err)?.is_some() {
+                    CreateCredentialOutcome::AlreadyExists
+                } else {
+                    let mut user_count = 0usize;
+                    let mut exceeded = cap == 0;
+                    if !exceeded {
+                        for entry in by_user.range((cred.user_id.as_str(), "")..).map_err(map_storage_err)? {
+                            let (k, _) = entry.map_err(map_storage_err)?;
+                            if k.value().0 != cred.user_id {
+                                break;
+                            }
+                            user_count += 1;
+                            if user_count >= cap {
+                                exceeded = true;
+                                break;
+                            }
+                        }
+                    }
+                    if exceeded {
+                        CreateCredentialOutcome::QuotaExceeded
+                    } else {
+                        let bytes = serialize_json("webauthn credential record", &cred)?;
+                        creds.insert(cred.credential_id_b64.as_str(), bytes.as_slice()).map_err(map_storage_err)?;
+                        by_user
+                            .insert((cred.user_id.as_str(), cred.credential_id_b64.as_str()), ())
+                            .map_err(map_storage_err)?;
+                        CreateCredentialOutcome::Created
+                    }
+                }
+            };
+            if outcome == CreateCredentialOutcome::Created {
+                write_tx.commit().map_err(map_commit_err)?;
+            }
+            Ok(outcome)
+        })
+        .await
+    }
+
+    async fn find_by_credential_id(
+        &self,
+        credential_id_b64: &str,
+    ) -> Result<Option<WebAuthnCredentialRecord>, AuthError> {
+        let cid = credential_id_b64.to_owned();
+        self.run_blocking(move |db| {
+            let read_tx = db.begin_read().map_err(map_tx_err)?;
+            let creds = read_tx.open_table(WEBAUTHN_CREDENTIALS_TABLE).map_err(map_table_err)?;
+            let Some(guard) = creds.get(cid.as_str()).map_err(map_storage_err)? else {
+                return Ok(None);
+            };
+            deserialize_json("corrupt webauthn credential record", guard.value()).map(Some)
+        })
+        .await
+    }
+
+    async fn list_for_user(&self, user_id: &str) -> Result<Vec<WebAuthnCredentialRecord>, AuthError> {
+        let user_id = user_id.to_owned();
+        self.run_blocking(move |db| {
+            let read_tx = db.begin_read().map_err(map_tx_err)?;
+            let by_user = read_tx.open_table(WEBAUTHN_CREDENTIALS_BY_USER_TABLE).map_err(map_table_err)?;
+            let creds = read_tx.open_table(WEBAUTHN_CREDENTIALS_TABLE).map_err(map_table_err)?;
+
+            let mut out = Vec::new();
+            for entry in by_user.range((user_id.as_str(), "")..).map_err(map_storage_err)? {
+                let (k, _) = entry.map_err(map_storage_err)?;
+                let (uid, cid) = k.value();
+                if uid != user_id {
+                    break;
+                }
+                if let Some(guard) = creds.get(cid).map_err(map_storage_err)? {
+                    let rec: WebAuthnCredentialRecord =
+                        deserialize_json("corrupt webauthn credential record", guard.value())?;
+                    if rec.user_id == user_id {
+                        out.push(rec);
+                    }
+                }
+            }
+            out.sort_by(|a, b| {
+                a.created_at.cmp(&b.created_at).then_with(|| a.credential_id_b64.cmp(&b.credential_id_b64))
+            });
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn update_sign_count(
+        &self,
+        credential_id_b64: &str,
+        new_sign_count: u32,
+        backup_state: bool,
+        last_used_at: i64,
+    ) -> Result<bool, AuthError> {
+        let cid = credential_id_b64.to_owned();
+        self.run_blocking(move |db| {
+            let write_tx = db.begin_write().map_err(map_tx_err)?;
+            let updated = {
+                let mut creds = write_tx.open_table(WEBAUTHN_CREDENTIALS_TABLE).map_err(map_table_err)?;
+                let existing = creds.get(cid.as_str()).map_err(map_storage_err)?.map(|g| g.value().to_vec());
+                let Some(raw) = existing else {
+                    return Ok(false);
+                };
+                let mut cred: WebAuthnCredentialRecord = deserialize_json("corrupt webauthn credential record", &raw)?;
+                let monotonic_ok = (new_sign_count == 0 && cred.sign_count == 0) || new_sign_count > cred.sign_count;
+                if !monotonic_ok {
+                    return Ok(false);
+                }
+                cred.sign_count = new_sign_count;
+                cred.backup_state = backup_state;
+                cred.last_used_at = Some(last_used_at);
+                let bytes = serialize_json("webauthn credential record", &cred)?;
+                creds.insert(cid.as_str(), bytes.as_slice()).map_err(map_storage_err)?;
+                true
+            };
+            if updated {
+                write_tx.commit().map_err(map_commit_err)?;
+            }
+            Ok(updated)
+        })
+        .await
+    }
+
+    async fn delete_credential(&self, user_id: &str, credential_id_b64: &str) -> Result<bool, AuthError> {
+        Ok(matches!(
+            self.delete_credential_if_above_min(user_id, credential_id_b64, 0).await?,
+            DeleteCredentialOutcome::Deleted
+        ))
+    }
+
+    async fn delete_credential_if_above_min(
+        &self,
+        user_id: &str,
+        credential_id_b64: &str,
+        min_remaining: usize,
+    ) -> Result<DeleteCredentialOutcome, AuthError> {
+        let user_id = user_id.to_owned();
+        let cid = credential_id_b64.to_owned();
+        self.run_blocking(move |db| {
+            let write_tx = db.begin_write().map_err(map_tx_err)?;
+            let outcome = {
+                let mut creds = write_tx.open_table(WEBAUTHN_CREDENTIALS_TABLE).map_err(map_table_err)?;
+                let mut by_user = write_tx.open_table(WEBAUTHN_CREDENTIALS_BY_USER_TABLE).map_err(map_table_err)?;
+                let existing = creds.get(cid.as_str()).map_err(map_storage_err)?.map(|g| g.value().to_vec());
+                let Some(raw) = existing else {
+                    return Ok(DeleteCredentialOutcome::NotFound);
+                };
+                let cred: WebAuthnCredentialRecord = deserialize_json("corrupt webauthn credential record", &raw)?;
+                if cred.user_id != user_id {
+                    return Ok(DeleteCredentialOutcome::NotFound);
+                }
+                if min_remaining > 0 {
+                    let mut owned_count = 0usize;
+                    for entry in by_user.range((user_id.as_str(), "")..).map_err(map_storage_err)? {
+                        let (k, _) = entry.map_err(map_storage_err)?;
+                        if k.value().0 != user_id {
+                            break;
+                        }
+                        owned_count += 1;
+                    }
+                    if owned_count <= min_remaining {
+                        return Ok(DeleteCredentialOutcome::BelowMinimum);
+                    }
+                }
+                creds.remove(cid.as_str()).map_err(map_storage_err)?;
+                by_user.remove((user_id.as_str(), cid.as_str())).map_err(map_storage_err)?;
+                DeleteCredentialOutcome::Deleted
+            };
+            if outcome == DeleteCredentialOutcome::Deleted {
+                write_tx.commit().map_err(map_commit_err)?;
+            }
+            Ok(outcome)
         })
         .await
     }

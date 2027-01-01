@@ -63,10 +63,44 @@ const MAX_FILTER_TOKENS: usize = 256;
 const MAX_PATCH_OPERATIONS: usize = 128;
 /// Maximum directory records scanned in-memory for filtered queries.
 const MAX_FILTER_SCAN_RECORDS: usize = 50_000;
+/// Maximum member entries processed on a single group payload or stored per SCIM group.
+pub const MAX_SCIM_GROUP_MEMBERS: usize = 5_000;
+/// Maximum total SCIM groups permitted by bounded stores (anti-`DoS`).
+pub const MAX_SCIM_GROUPS: usize = MAX_FILTER_SCAN_RECORDS;
 /// Maximum member entries processed on a single group payload.
-const MAX_GROUP_MEMBERS_PER_OP: usize = 5_000;
+const MAX_GROUP_MEMBERS_PER_OP: usize = MAX_SCIM_GROUP_MEMBERS;
 /// Attribute key used to store SCIM `externalId` when a user already has a non-SCIM `external_provider`.
 const SCIM_EXTERNAL_ID_ATTR: &str = "scim_external_id";
+
+/// Validates field lengths, control characters, and anti-`DoS` member limits on a [`ScimGroupRecord`]
+/// before persistence in any [`ScimGroupStore`].
+pub(crate) fn validate_scim_group_record(group: &ScimGroupRecord) -> Result<(), AuthError> {
+    if group.id.trim().is_empty() || group.id.len() > 128 || group.id.chars().any(char::is_control) {
+        return Err(AuthError::storage("scim group id must be 1..=128 printable bytes"));
+    }
+    if group.display_name.trim().is_empty()
+        || group.display_name.len() > 256
+        || group.display_name.chars().any(char::is_control)
+    {
+        return Err(AuthError::storage("scim group display_name must be 1..=256 printable bytes"));
+    }
+    if let Some(ext) = &group.external_id
+        && (ext.len() > 256 || ext.chars().any(char::is_control))
+    {
+        return Err(AuthError::storage("scim group external_id must be <= 256 printable bytes"));
+    }
+    if group.member_user_ids.len() > MAX_SCIM_GROUP_MEMBERS {
+        return Err(AuthError::storage(format!(
+            "scim group member count exceeds maximum limit of {MAX_SCIM_GROUP_MEMBERS}"
+        )));
+    }
+    for uid in &group.member_user_ids {
+        if uid.trim().is_empty() || uid.len() > 128 || uid.chars().any(char::is_control) {
+            return Err(AuthError::storage("scim group member user_id must be 1..=128 printable bytes"));
+        }
+    }
+    Ok(())
+}
 
 /// Persisted SCIM 2.0 Group directory record.
 #[non_exhaustive]
@@ -136,7 +170,11 @@ impl MemoryScimGroupStore {
 #[async_trait]
 impl ScimGroupStore for MemoryScimGroupStore {
     async fn create_group(&self, group: ScimGroupRecord) -> Result<(), AuthError> {
+        validate_scim_group_record(&group)?;
         let mut guard = self.groups.write().map_err(|_| AuthError::storage("scim group lock poisoned"))?;
+        if guard.len() >= MAX_SCIM_GROUPS {
+            return Err(AuthError::storage("scim group store capacity exceeded"));
+        }
         if guard.contains_key(&group.id) {
             return Err(AuthError::storage(format!("scim group id already exists: {}", group.id)));
         }
@@ -168,7 +206,8 @@ impl ScimGroupStore for MemoryScimGroupStore {
         Ok((page, total))
     }
 
-    async fn update_group(&self, mut group: ScimGroupRecord) -> Result<(), AuthError> {
+    async fn update_group(&self, group: ScimGroupRecord) -> Result<(), AuthError> {
+        validate_scim_group_record(&group)?;
         let mut guard = self.groups.write().map_err(|_| AuthError::storage("scim group lock poisoned"))?;
         if !guard.contains_key(&group.id) {
             return Err(AuthError::storage(format!("scim group not found: {}", group.id)));
@@ -177,7 +216,6 @@ impl ScimGroupStore for MemoryScimGroupStore {
         if guard.values().any(|g| g.id != group.id && g.display_name.to_lowercase() == needle) {
             return Err(AuthError::storage(format!("scim group displayName already exists: {}", group.display_name)));
         }
-        group.updated_at = now_unix_secs();
         guard.insert(group.id.clone(), group);
         Ok(())
     }
@@ -194,8 +232,12 @@ impl ScimGroupStore for MemoryScimGroupStore {
 pub struct ScimConfig {
     /// Lowercase hex SHA-256 hashes of dedicated SCIM Bearer tokens (constant-time verified).
     pub bearer_token_hashes: Vec<String>,
-    /// Allow scoped API tokens (`feature = "api-tokens"`) carrying `"scim:read"` / `"scim:write"`.
+    /// Allow scoped API tokens (`feature = "api-tokens"`) carrying `"scim:read"`, `"scim:write"`,
+    /// or `"admin"` (when the token owner also holds the `"admin"` role).
     pub allow_scoped_api_tokens: bool,
+    /// Optional domain role required on the owning [`UserRecord::roles`] whenever a scoped API token
+    /// authenticates to SCIM (defense-in-depth when self-service API tokens are enabled).
+    pub required_api_token_owner_role: Option<String>,
     /// Maximum `count` returned per list response (default `200`, hard-capped at `500`).
     pub max_page_size: usize,
     /// Maximum filter parenthesis / `not` nesting depth (default `8`, hard-capped at `16`).
@@ -209,6 +251,7 @@ impl Default for ScimConfig {
         Self {
             bearer_token_hashes: Vec::new(),
             allow_scoped_api_tokens: false,
+            required_api_token_owner_role: None,
             max_page_size: 200,
             max_filter_depth: 8,
             external_provider_tag: "scim".to_owned(),
@@ -221,6 +264,7 @@ impl fmt::Debug for ScimConfig {
         f.debug_struct("ScimConfig")
             .field("bearer_token_hashes_count", &self.bearer_token_hashes.len())
             .field("allow_scoped_api_tokens", &self.allow_scoped_api_tokens)
+            .field("required_api_token_owner_role", &self.required_api_token_owner_role)
             .field("max_page_size", &self.max_page_size)
             .field("max_filter_depth", &self.max_filter_depth)
             .field("external_provider_tag", &self.external_provider_tag)
@@ -242,6 +286,12 @@ impl ScimConfig {
     #[must_use]
     pub fn with_allow_scoped_api_tokens(mut self, allow: bool) -> Self {
         self.allow_scoped_api_tokens = allow;
+        self
+    }
+
+    #[must_use]
+    pub fn with_required_api_token_owner_role(mut self, role: Option<String>) -> Self {
+        self.required_api_token_owner_role = role;
         self
     }
 
@@ -281,6 +331,11 @@ impl ScimConfig {
             || self.external_provider_tag.chars().any(char::is_control)
         {
             return Err(AuthError::config("scim.external_provider_tag must be 1..=64 printable characters"));
+        }
+        if let Some(role) = &self.required_api_token_owner_role
+            && (role.trim().is_empty() || role.len() > 64 || role.chars().any(char::is_control))
+        {
+            return Err(AuthError::config("scim.required_api_token_owner_role must be 1..=64 printable characters"));
         }
         for hash in &self.bearer_token_hashes {
             if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -374,6 +429,18 @@ impl From<AuthError> for ScimError {
         tracing::error!(error = %err, "SCIM underlying auth/storage error");
         Self::Internal("storage error".to_owned())
     }
+}
+
+/// Maps concurrent unique `displayName` collisions returned by `ScimGroupStore` writes into
+/// RFC 7644 `409 Conflict` (`uniqueness`) instead of `500 Internal Server Error`.
+fn map_group_store_write_error(err: AuthError) -> ScimError {
+    if let AuthError::Storage { ref message, .. } = err {
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("displayname already exists") || lower.contains("idx_auth_scim_groups_display_name_lower") {
+            return ScimError::conflict("uniqueness", "Group displayName already exists");
+        }
+    }
+    ScimError::from(err)
 }
 
 /// RFC 7644 `PatchOp` request body.
@@ -524,7 +591,14 @@ impl ScimService {
             if user.disabled {
                 return Err(ScimError::Unauthorized("token owner disabled".to_owned()));
             }
-            let has_write = record.scopes.contains("scim:write");
+            if let Some(required_role) = self.config.required_api_token_owner_role.as_deref()
+                && !user.roles.iter().any(|r| r.eq_ignore_ascii_case(required_role))
+            {
+                return Err(ScimError::Forbidden("API token owner lacks required SCIM role".to_owned()));
+            }
+            let has_admin_write =
+                record.scopes.contains("admin") && user.roles.iter().any(|r| r.eq_ignore_ascii_case("admin"));
+            let has_write = record.scopes.contains("scim:write") || has_admin_write;
             let has_read = has_write || record.scopes.contains("scim:read");
             if (require_write && !has_write) || (!require_write && !has_read) {
                 return Err(ScimError::Forbidden("API token lacks required SCIM scope".to_owned()));
@@ -950,7 +1024,7 @@ impl ScimService {
         group.external_id = external_id;
         group.member_user_ids = member_ids;
 
-        self.groups.create_group(group.clone()).await?;
+        self.groups.create_group(group.clone()).await.map_err(map_group_store_write_error)?;
         self.sync_group_membership_delta(None, &BTreeSet::new(), Some(&group.display_name), &group.member_user_ids)
             .await?;
 
@@ -1001,7 +1075,7 @@ impl ScimService {
         updated.member_user_ids = member_ids;
         updated.updated_at = now_unix_secs();
 
-        self.groups.update_group(updated.clone()).await?;
+        self.groups.update_group(updated.clone()).await.map_err(map_group_store_write_error)?;
         self.sync_group_membership_delta(
             Some(&existing.display_name),
             &existing.member_user_ids,
@@ -1052,7 +1126,7 @@ impl ScimService {
         self.verify_users_exist(&added_members).await?;
 
         updated.updated_at = now_unix_secs();
-        self.groups.update_group(updated.clone()).await?;
+        self.groups.update_group(updated.clone()).await.map_err(map_group_store_write_error)?;
         self.sync_group_membership_delta(
             Some(&existing.display_name),
             &existing.member_user_ids,
@@ -2233,7 +2307,7 @@ fn format_rfc3339_utc(unix_secs: i64) -> String {
 // ============================================================================
 
 #[cfg(feature = "axum")]
-mod axum_transport {
+pub(crate) mod axum_transport {
     use std::net::SocketAddr;
     use std::sync::Arc;
 
@@ -2294,7 +2368,7 @@ mod axum_transport {
         Ok(ParsedListQuery { filter: raw.filter, start_index, count })
     }
 
-    fn scim_json_response(status: StatusCode, body: &Value) -> Response {
+    pub(crate) fn scim_json_response(status: StatusCode, body: &Value) -> Response {
         let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
         let mut resp = (status, bytes).into_response();
         resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(SCIM_CONTENT_TYPE));
@@ -2302,7 +2376,7 @@ mod axum_transport {
         resp
     }
 
-    fn scim_error_response(err: &ScimError) -> Response {
+    pub(crate) fn scim_error_response(err: &ScimError) -> Response {
         let status = StatusCode::from_u16(err.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         scim_json_response(status, &err.to_scim_json())
     }
@@ -2330,7 +2404,10 @@ mod axum_transport {
 
     fn extract_request_context(headers: &HeaderMap, peer: Option<SocketAddr>) -> RequestContext {
         let ip_addr = peer.map(|a| a.ip().to_string());
-        let user_agent = headers.get(USER_AGENT).and_then(|v| v.to_str().ok()).map(|s| s.chars().take(512).collect());
+        let user_agent = headers
+            .get(USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.chars().filter(|c| !c.is_control()).take(512).collect());
         RequestContext::new(ip_addr, user_agent)
     }
 
@@ -2347,14 +2424,18 @@ mod axum_transport {
         Ok(())
     }
 
-    async fn authenticate_and_read_json(svc: &ScimService, req: Request) -> Result<(RequestContext, Value), Response> {
+    async fn authenticate_and_read_json_with_ctx(
+        svc: &ScimService,
+        req: Request,
+        ctx_override: Option<RequestContext>,
+    ) -> Result<(RequestContext, Value), Response> {
         // Authenticate BEFORE inspecting Content-Type or buffering/parsing request body.
         require_scim_auth(svc, req.headers(), true).await?;
         let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
         let (parts, body) = req.into_parts();
         let headers = parts.headers;
         check_scim_json_content_type(&headers)?;
-        let ctx = extract_request_context(&headers, peer);
+        let ctx = ctx_override.unwrap_or_else(|| extract_request_context(&headers, peer));
         let bytes: Bytes = axum::body::to_bytes(body, SCIM_MAX_BODY_BYTES).await.map_err(|_| {
             scim_error_response(&ScimError::PayloadTooLarge(format!(
                 "SCIM request body exceeds {SCIM_MAX_BODY_BYTES} bytes"
@@ -2365,29 +2446,29 @@ mod axum_transport {
         Ok((ctx, val))
     }
 
-    async fn get_service_provider_config(State(svc): State<Arc<ScimService>>, headers: HeaderMap) -> Response {
-        if let Err(resp) = require_scim_auth(&svc, &headers, false).await {
+    pub(crate) async fn dispatch_service_provider_config(svc: &ScimService, headers: &HeaderMap) -> Response {
+        if let Err(resp) = require_scim_auth(svc, headers, false).await {
             return resp;
         }
         scim_json_response(StatusCode::OK, &svc.service_provider_config())
     }
 
-    async fn get_resource_types(State(svc): State<Arc<ScimService>>, headers: HeaderMap) -> Response {
-        if let Err(resp) = require_scim_auth(&svc, &headers, false).await {
+    pub(crate) async fn dispatch_resource_types(svc: &ScimService, headers: &HeaderMap) -> Response {
+        if let Err(resp) = require_scim_auth(svc, headers, false).await {
             return resp;
         }
         scim_json_response(StatusCode::OK, &svc.resource_types())
     }
 
-    async fn get_schemas(State(svc): State<Arc<ScimService>>, headers: HeaderMap) -> Response {
-        if let Err(resp) = require_scim_auth(&svc, &headers, false).await {
+    pub(crate) async fn dispatch_schemas(svc: &ScimService, headers: &HeaderMap) -> Response {
+        if let Err(resp) = require_scim_auth(svc, headers, false).await {
             return resp;
         }
         scim_json_response(StatusCode::OK, &svc.schemas())
     }
 
-    async fn list_users(State(svc): State<Arc<ScimService>>, req: Request) -> Response {
-        if let Err(resp) = require_scim_auth(&svc, req.headers(), false).await {
+    pub(crate) async fn dispatch_list_users(svc: &ScimService, req: Request) -> Response {
+        if let Err(resp) = require_scim_auth(svc, req.headers(), false).await {
             return resp;
         }
         let q = match parse_list_query(req.uri()) {
@@ -2400,8 +2481,12 @@ mod axum_transport {
         }
     }
 
-    async fn create_user(State(svc): State<Arc<ScimService>>, req: Request) -> Response {
-        let (ctx, payload) = match authenticate_and_read_json(&svc, req).await {
+    pub(crate) async fn dispatch_create_user(
+        svc: &ScimService,
+        req: Request,
+        ctx_override: Option<RequestContext>,
+    ) -> Response {
+        let (ctx, payload) = match authenticate_and_read_json_with_ctx(svc, req, ctx_override).await {
             Ok(v) => v,
             Err(resp) => return resp,
         };
@@ -2411,29 +2496,39 @@ mod axum_transport {
         }
     }
 
-    async fn get_user(State(svc): State<Arc<ScimService>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-        if let Err(resp) = require_scim_auth(&svc, &headers, false).await {
+    pub(crate) async fn dispatch_get_user(svc: &ScimService, headers: &HeaderMap, id: &str) -> Response {
+        if let Err(resp) = require_scim_auth(svc, headers, false).await {
             return resp;
         }
-        match svc.get_user(&id).await {
+        match svc.get_user(id).await {
             Ok(val) => scim_json_response(StatusCode::OK, &val),
             Err(err) => scim_error_response(&err),
         }
     }
 
-    async fn replace_user(State(svc): State<Arc<ScimService>>, Path(id): Path<String>, req: Request) -> Response {
-        let (ctx, payload) = match authenticate_and_read_json(&svc, req).await {
+    pub(crate) async fn dispatch_replace_user(
+        svc: &ScimService,
+        id: &str,
+        req: Request,
+        ctx_override: Option<RequestContext>,
+    ) -> Response {
+        let (ctx, payload) = match authenticate_and_read_json_with_ctx(svc, req, ctx_override).await {
             Ok(v) => v,
             Err(resp) => return resp,
         };
-        match svc.replace_user(&id, &payload, &ctx).await {
+        match svc.replace_user(id, &payload, &ctx).await {
             Ok(val) => scim_json_response(StatusCode::OK, &val),
             Err(err) => scim_error_response(&err),
         }
     }
 
-    async fn patch_user(State(svc): State<Arc<ScimService>>, Path(id): Path<String>, req: Request) -> Response {
-        let (ctx, payload) = match authenticate_and_read_json(&svc, req).await {
+    pub(crate) async fn dispatch_patch_user(
+        svc: &ScimService,
+        id: &str,
+        req: Request,
+        ctx_override: Option<RequestContext>,
+    ) -> Response {
+        let (ctx, payload) = match authenticate_and_read_json_with_ctx(svc, req, ctx_override).await {
             Ok(v) => v,
             Err(resp) => return resp,
         };
@@ -2443,27 +2538,32 @@ mod axum_transport {
                 return scim_error_response(&ScimError::bad_request("invalidSyntax", "invalid SCIM PatchOp payload"));
             }
         };
-        match svc.patch_user(&id, &patch, &ctx).await {
+        match svc.patch_user(id, &patch, &ctx).await {
             Ok(val) => scim_json_response(StatusCode::OK, &val),
             Err(err) => scim_error_response(&err),
         }
     }
 
-    async fn delete_user(State(svc): State<Arc<ScimService>>, Path(id): Path<String>, req: Request) -> Response {
+    pub(crate) async fn dispatch_delete_user(
+        svc: &ScimService,
+        id: &str,
+        req: Request,
+        ctx_override: Option<RequestContext>,
+    ) -> Response {
         let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
         let headers = req.headers();
-        if let Err(resp) = require_scim_auth(&svc, headers, true).await {
+        if let Err(resp) = require_scim_auth(svc, headers, true).await {
             return resp;
         }
-        let ctx = extract_request_context(headers, peer);
-        match svc.delete_user(&id, &ctx).await {
+        let ctx = ctx_override.unwrap_or_else(|| extract_request_context(headers, peer));
+        match svc.delete_user(id, &ctx).await {
             Ok(()) => scim_no_content_response(),
             Err(err) => scim_error_response(&err),
         }
     }
 
-    async fn list_groups(State(svc): State<Arc<ScimService>>, req: Request) -> Response {
-        if let Err(resp) = require_scim_auth(&svc, req.headers(), false).await {
+    pub(crate) async fn dispatch_list_groups(svc: &ScimService, req: Request) -> Response {
+        if let Err(resp) = require_scim_auth(svc, req.headers(), false).await {
             return resp;
         }
         let q = match parse_list_query(req.uri()) {
@@ -2476,8 +2576,12 @@ mod axum_transport {
         }
     }
 
-    async fn create_group(State(svc): State<Arc<ScimService>>, req: Request) -> Response {
-        let (ctx, payload) = match authenticate_and_read_json(&svc, req).await {
+    pub(crate) async fn dispatch_create_group(
+        svc: &ScimService,
+        req: Request,
+        ctx_override: Option<RequestContext>,
+    ) -> Response {
+        let (ctx, payload) = match authenticate_and_read_json_with_ctx(svc, req, ctx_override).await {
             Ok(v) => v,
             Err(resp) => return resp,
         };
@@ -2487,29 +2591,39 @@ mod axum_transport {
         }
     }
 
-    async fn get_group(State(svc): State<Arc<ScimService>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-        if let Err(resp) = require_scim_auth(&svc, &headers, false).await {
+    pub(crate) async fn dispatch_get_group(svc: &ScimService, headers: &HeaderMap, id: &str) -> Response {
+        if let Err(resp) = require_scim_auth(svc, headers, false).await {
             return resp;
         }
-        match svc.get_group(&id).await {
+        match svc.get_group(id).await {
             Ok(val) => scim_json_response(StatusCode::OK, &val),
             Err(err) => scim_error_response(&err),
         }
     }
 
-    async fn replace_group(State(svc): State<Arc<ScimService>>, Path(id): Path<String>, req: Request) -> Response {
-        let (ctx, payload) = match authenticate_and_read_json(&svc, req).await {
+    pub(crate) async fn dispatch_replace_group(
+        svc: &ScimService,
+        id: &str,
+        req: Request,
+        ctx_override: Option<RequestContext>,
+    ) -> Response {
+        let (ctx, payload) = match authenticate_and_read_json_with_ctx(svc, req, ctx_override).await {
             Ok(v) => v,
             Err(resp) => return resp,
         };
-        match svc.replace_group(&id, &payload, &ctx).await {
+        match svc.replace_group(id, &payload, &ctx).await {
             Ok(val) => scim_json_response(StatusCode::OK, &val),
             Err(err) => scim_error_response(&err),
         }
     }
 
-    async fn patch_group(State(svc): State<Arc<ScimService>>, Path(id): Path<String>, req: Request) -> Response {
-        let (ctx, payload) = match authenticate_and_read_json(&svc, req).await {
+    pub(crate) async fn dispatch_patch_group(
+        svc: &ScimService,
+        id: &str,
+        req: Request,
+        ctx_override: Option<RequestContext>,
+    ) -> Response {
+        let (ctx, payload) = match authenticate_and_read_json_with_ctx(svc, req, ctx_override).await {
             Ok(v) => v,
             Err(resp) => return resp,
         };
@@ -2519,23 +2633,88 @@ mod axum_transport {
                 return scim_error_response(&ScimError::bad_request("invalidSyntax", "invalid SCIM PatchOp payload"));
             }
         };
-        match svc.patch_group(&id, &patch, &ctx).await {
+        match svc.patch_group(id, &patch, &ctx).await {
             Ok(val) => scim_json_response(StatusCode::OK, &val),
             Err(err) => scim_error_response(&err),
         }
     }
 
-    async fn delete_group(State(svc): State<Arc<ScimService>>, Path(id): Path<String>, req: Request) -> Response {
+    pub(crate) async fn dispatch_delete_group(
+        svc: &ScimService,
+        id: &str,
+        req: Request,
+        ctx_override: Option<RequestContext>,
+    ) -> Response {
         let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
         let headers = req.headers();
-        if let Err(resp) = require_scim_auth(&svc, headers, true).await {
+        if let Err(resp) = require_scim_auth(svc, headers, true).await {
             return resp;
         }
-        let ctx = extract_request_context(headers, peer);
-        match svc.delete_group(&id, &ctx).await {
+        let ctx = ctx_override.unwrap_or_else(|| extract_request_context(headers, peer));
+        match svc.delete_group(id, &ctx).await {
             Ok(()) => scim_no_content_response(),
             Err(err) => scim_error_response(&err),
         }
+    }
+
+    async fn get_service_provider_config(State(svc): State<Arc<ScimService>>, headers: HeaderMap) -> Response {
+        dispatch_service_provider_config(&svc, &headers).await
+    }
+
+    async fn get_resource_types(State(svc): State<Arc<ScimService>>, headers: HeaderMap) -> Response {
+        dispatch_resource_types(&svc, &headers).await
+    }
+
+    async fn get_schemas(State(svc): State<Arc<ScimService>>, headers: HeaderMap) -> Response {
+        dispatch_schemas(&svc, &headers).await
+    }
+
+    async fn list_users(State(svc): State<Arc<ScimService>>, req: Request) -> Response {
+        dispatch_list_users(&svc, req).await
+    }
+
+    async fn create_user(State(svc): State<Arc<ScimService>>, req: Request) -> Response {
+        dispatch_create_user(&svc, req, None).await
+    }
+
+    async fn get_user(State(svc): State<Arc<ScimService>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+        dispatch_get_user(&svc, &headers, &id).await
+    }
+
+    async fn replace_user(State(svc): State<Arc<ScimService>>, Path(id): Path<String>, req: Request) -> Response {
+        dispatch_replace_user(&svc, &id, req, None).await
+    }
+
+    async fn patch_user(State(svc): State<Arc<ScimService>>, Path(id): Path<String>, req: Request) -> Response {
+        dispatch_patch_user(&svc, &id, req, None).await
+    }
+
+    async fn delete_user(State(svc): State<Arc<ScimService>>, Path(id): Path<String>, req: Request) -> Response {
+        dispatch_delete_user(&svc, &id, req, None).await
+    }
+
+    async fn list_groups(State(svc): State<Arc<ScimService>>, req: Request) -> Response {
+        dispatch_list_groups(&svc, req).await
+    }
+
+    async fn create_group(State(svc): State<Arc<ScimService>>, req: Request) -> Response {
+        dispatch_create_group(&svc, req, None).await
+    }
+
+    async fn get_group(State(svc): State<Arc<ScimService>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+        dispatch_get_group(&svc, &headers, &id).await
+    }
+
+    async fn replace_group(State(svc): State<Arc<ScimService>>, Path(id): Path<String>, req: Request) -> Response {
+        dispatch_replace_group(&svc, &id, req, None).await
+    }
+
+    async fn patch_group(State(svc): State<Arc<ScimService>>, Path(id): Path<String>, req: Request) -> Response {
+        dispatch_patch_group(&svc, &id, req, None).await
+    }
+
+    async fn delete_group(State(svc): State<Arc<ScimService>>, Path(id): Path<String>, req: Request) -> Response {
+        dispatch_delete_group(&svc, &id, req, None).await
     }
 
     /// Builds an Axum 0.8 SCIM 2.0 router mounting `/ServiceProviderConfig`, `/ResourceTypes`,

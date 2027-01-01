@@ -1,3 +1,10 @@
+#[cfg(feature = "saml")]
+mod saml;
+#[cfg(feature = "scim")]
+mod scim;
+#[cfg(feature = "webauthn")]
+mod webauthn;
+
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -8,7 +15,14 @@ use axum::extract::DefaultBodyLimit;
 use axum::extract::Path;
 #[cfg(feature = "oidc")]
 use axum::extract::Query;
-#[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "kz", feature = "api-tokens"))]
+#[cfg(any(
+    feature = "local",
+    feature = "ldap",
+    feature = "totp",
+    feature = "kz",
+    feature = "api-tokens",
+    feature = "webauthn"
+))]
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, FromRef, FromRequestParts, Request, State};
 #[cfg(feature = "oidc")]
@@ -41,6 +55,10 @@ use serde::Serialize;
 #[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "kz"))]
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+#[cfg(feature = "saml")]
+pub use self::saml::{build_clear_saml_state_cookie_header, build_saml_state_cookie_header, saml_state_cookie_hash};
+#[cfg(feature = "scim")]
+pub use self::scim::{mount_scim_routes, scim_routes};
 #[cfg(feature = "api-tokens")]
 use crate::api_tokens::ApiTokenSummary;
 use crate::audit::{AuditEvent, AuditEventType, AuditOutcome};
@@ -50,11 +68,13 @@ use crate::audit::{AuditEvent, AuditEventType, AuditOutcome};
     feature = "totp",
     feature = "oidc",
     feature = "kz",
-    feature = "api-tokens"
+    feature = "api-tokens",
+    feature = "saml",
+    feature = "webauthn"
 ))]
 use crate::error::PublicErrorCode;
 use crate::error::{AuthError, ProblemDetails};
-#[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "kz"))]
+#[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "kz", feature = "webauthn"))]
 use crate::principal::IssuedSession;
 #[cfg(any(feature = "local", feature = "ldap", feature = "totp"))]
 use crate::principal::SecretString;
@@ -70,13 +90,13 @@ const STANDARD_BODY_LIMIT_BYTES: usize = 16 * 1024;
 /// Maximum JSON request body size for KZ EDS CMS/XML signature verification endpoints (3 MiB).
 #[cfg(feature = "kz")]
 const KZ_SIGNATURE_BODY_LIMIT_BYTES: usize = 3 * 1024 * 1024;
-#[cfg(any(feature = "local", feature = "ldap"))]
+#[cfg(any(feature = "local", feature = "ldap", feature = "webauthn"))]
 const MAX_USERNAME_BYTES: usize = 256;
 #[cfg(any(feature = "local", feature = "ldap", feature = "totp"))]
 const MAX_PASSWORD_BYTES: usize = 4096;
 #[cfg(feature = "totp")]
 const MAX_MFA_CODE_BYTES: usize = 64;
-#[cfg(any(feature = "totp", feature = "kz"))]
+#[cfg(any(feature = "totp", feature = "kz", feature = "webauthn"))]
 const MAX_TOKEN_FIELD_BYTES: usize = 512;
 const MAX_USER_AGENT_CHARS: usize = 512;
 
@@ -128,9 +148,18 @@ pub struct AuthHttpConfig {
     /// Optional safe relative redirect path when an OIDC callback fails (e.g., `"/login"`).
     /// When configured, the callback redirects with `303 See Other` and `?error=<code>`.
     pub oidc_error_redirect_path: Option<String>,
+    /// Cookie name used to bind the browser to an in-flight SAML `RelayState` token (default `"unbatch_saml_state"`).
+    pub saml_state_cookie_name: String,
+    /// Require the `HttpOnly` browser-bound SAML state cookie on `POST /saml/{provider}/acs`
+    /// to prevent SAML Login CSRF (default `true`; fail-closed).
+    pub saml_require_state_cookie: bool,
+    /// Optional safe relative redirect path when a SAML ACS login requires local TOTP MFA (e.g., `"/mfa"`).
+    pub saml_mfa_redirect_path: Option<String>,
+    /// Optional safe relative redirect path when a SAML ACS callback fails (e.g., `"/login"`).
+    pub saml_error_redirect_path: Option<String>,
     /// Client IP extraction strategy for IP rate limiting and SIEM `src=` logging.
     pub client_ip_source: ClientIpSource,
-    /// Default redirect URL after OIDC callback when no `redirect_to` was requested.
+    /// Default redirect URL after OIDC/SAML callback when no `redirect_to` was requested.
     pub default_post_login_redirect: String,
 }
 
@@ -146,6 +175,10 @@ impl Default for AuthHttpConfig {
             oidc_mfa_redirect_path: None,
             oidc_mfa_cookie_name: "unbatch_mfa_challenge".to_owned(),
             oidc_error_redirect_path: None,
+            saml_state_cookie_name: "unbatch_saml_state".to_owned(),
+            saml_require_state_cookie: true,
+            saml_mfa_redirect_path: None,
+            saml_error_redirect_path: None,
             client_ip_source: ClientIpSource::PeerAddr,
             default_post_login_redirect: "/".to_owned(),
         }
@@ -214,6 +247,30 @@ impl AuthHttpConfig {
     }
 
     #[must_use]
+    pub fn with_saml_state_cookie_name(mut self, name: impl Into<String>) -> Self {
+        self.saml_state_cookie_name = name.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_saml_require_state_cookie(mut self, require: bool) -> Self {
+        self.saml_require_state_cookie = require;
+        self
+    }
+
+    #[must_use]
+    pub fn with_saml_mfa_redirect_path(mut self, path: Option<String>) -> Self {
+        self.saml_mfa_redirect_path = path;
+        self
+    }
+
+    #[must_use]
+    pub fn with_saml_error_redirect_path(mut self, path: Option<String>) -> Self {
+        self.saml_error_redirect_path = path;
+        self
+    }
+
+    #[must_use]
     pub fn with_client_ip_source(mut self, source: ClientIpSource) -> Self {
         self.client_ip_source = source;
         self
@@ -226,16 +283,33 @@ impl AuthHttpConfig {
     }
 }
 
-/// Shared Axum state holding the [`AuthService`] and [`AuthHttpConfig`].
+/// Shared Axum state holding the [`AuthService`], [`AuthHttpConfig`], and optional [`crate::scim::ScimService`].
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct AuthHttpState {
     pub service: Arc<AuthService>,
     pub http_config: AuthHttpConfig,
+    #[cfg(feature = "scim")]
+    pub scim: Option<Arc<crate::scim::ScimService>>,
 }
 
 impl AuthHttpState {
     pub fn new(service: Arc<AuthService>, http_config: AuthHttpConfig) -> Self {
-        Self { service, http_config }
+        Self {
+            service,
+            http_config,
+            #[cfg(feature = "scim")]
+            scim: None,
+        }
+    }
+
+    /// Attaches a [`crate::scim::ScimService`] to serve `/scim/v2/*` routes via [`auth_routes`]
+    /// or [`mount_scim_routes`].
+    #[cfg(feature = "scim")]
+    #[must_use]
+    pub fn with_scim(mut self, scim: Arc<crate::scim::ScimService>) -> Self {
+        self.scim = Some(scim);
+        self
     }
 }
 
@@ -278,7 +352,9 @@ impl IntoResponse for AuthHttpError {
     feature = "totp",
     feature = "oidc",
     feature = "kz",
-    feature = "api-tokens"
+    feature = "api-tokens",
+    feature = "saml",
+    feature = "webauthn"
 ))]
 fn bad_request_response(detail: impl Into<String>) -> Response {
     problem_response(&ProblemDetails {
@@ -292,20 +368,55 @@ fn bad_request_response(detail: impl Into<String>) -> Response {
     })
 }
 
+/// Internal RFC 7807 `413 Payload Too Large` helper for bounded request bodies.
+#[cfg(any(
+    feature = "local",
+    feature = "ldap",
+    feature = "totp",
+    feature = "kz",
+    feature = "api-tokens",
+    feature = "saml",
+    feature = "webauthn"
+))]
+fn payload_too_large_response() -> Response {
+    problem_response(&ProblemDetails {
+        problem_type: "urn:unbatch:auth:payload-too-large".into(),
+        title: "Payload too large".into(),
+        status: 413,
+        detail: "Request body exceeds maximum allowed size".into(),
+        retry_after_secs: None,
+        challenge_token: None,
+        code: Some(PublicErrorCode::PayloadTooLarge),
+    })
+}
+
+/// Internal RFC 7807 `404 Not Found` helper with uniform non-enumerating semantics.
+#[cfg(any(feature = "api-tokens", feature = "webauthn"))]
+fn not_found_response(detail: impl Into<String>) -> Response {
+    problem_response(&ProblemDetails {
+        problem_type: "urn:unbatch:auth:not-found".into(),
+        title: "Not found".into(),
+        status: 404,
+        detail: detail.into(),
+        retry_after_secs: None,
+        challenge_token: None,
+        code: None,
+    })
+}
+
 /// Maps Axum `JsonRejection` to RFC 7807 `ProblemDetails`, preserving `413 Payload Too Large`
 /// when `DefaultBodyLimit` rejects an oversized body.
-#[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "kz", feature = "api-tokens"))]
+#[cfg(any(
+    feature = "local",
+    feature = "ldap",
+    feature = "totp",
+    feature = "kz",
+    feature = "api-tokens",
+    feature = "webauthn"
+))]
 fn json_rejection_response(rej: &JsonRejection, malformed_detail: &str) -> Response {
     if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        problem_response(&ProblemDetails {
-            problem_type: "urn:unbatch:auth:payload-too-large".into(),
-            title: "Payload too large".into(),
-            status: 413,
-            detail: "Request body exceeds maximum allowed size".into(),
-            retry_after_secs: None,
-            challenge_token: None,
-            code: Some(PublicErrorCode::PayloadTooLarge),
-        })
+        payload_too_large_response()
     } else {
         bad_request_response(malformed_detail)
     }
@@ -426,7 +537,7 @@ where
     }
 }
 
-async fn add_no_store_headers(mut response: Response) -> Response {
+pub(super) async fn add_no_store_headers(mut response: Response) -> Response {
     response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response.headers_mut().insert(PRAGMA, HeaderValue::from_static("no-cache"));
     response
@@ -444,6 +555,10 @@ async fn add_no_store_headers(mut response: Response) -> Response {
 /// - `POST /logout-all`
 /// - `GET  /me`
 /// - `GET  /oidc/{provider}/start` & `GET /oidc/{provider}/callback` (requires `oidc`)
+/// - `GET  /saml/{provider}/metadata`, `GET /saml/{provider}/login`, `POST /saml/{provider}/acs` (requires `saml`)
+/// - `POST /webauthn/register/{begin,finish}`, `POST /webauthn/authenticate/{begin,finish}`,
+///   `GET /webauthn/credentials`, `DELETE /webauthn/credentials/{id}` (requires `webauthn`)
+/// - `/scim/v2/{ServiceProviderConfig,ResourceTypes,Schemas,Users,Groups}` (requires `scim` + [`AuthHttpState::with_scim`])
 /// - `POST /kz/ncalayer/challenge` & `POST /kz/ncalayer/verify` (requires `kz`)
 /// - `POST /kz/egov-qr/init`, `GET /kz/egov-qr/{id}/meta`, `GET|PUT /kz/egov-qr/{id}/data`,
 ///   `GET /kz/egov-qr/{id}/status`, `POST /kz/egov-qr/{id}/exchange` (requires `kz`)
@@ -487,6 +602,15 @@ where
     let router = router
         .route("/oidc/{provider}/start", get(handle_oidc_start::<S>))
         .route("/oidc/{provider}/callback", get(handle_oidc_callback::<S>));
+
+    #[cfg(feature = "saml")]
+    let router = router.merge(saml::saml_routes::<S>());
+
+    #[cfg(feature = "webauthn")]
+    let router = router.merge(webauthn::webauthn_routes::<S>());
+
+    #[cfg(feature = "scim")]
+    let router = router.nest("/scim/v2", scim::scim_routes::<S>());
 
     #[cfg(feature = "kz")]
     let router = router
@@ -958,14 +1082,22 @@ fn request_context(headers: &HeaderMap, cfg: &AuthHttpConfig, peer_ip: Option<Ip
     RequestContext { ip_addr, user_agent }
 }
 
-#[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "oidc", feature = "kz"))]
+#[cfg(any(
+    feature = "local",
+    feature = "ldap",
+    feature = "totp",
+    feature = "oidc",
+    feature = "kz",
+    feature = "saml",
+    feature = "webauthn"
+))]
 async fn revoke_uncommitted_session(service: &AuthService, session_id: &str) {
     if let Err(err) = service.sessions().revoke_session(session_id, crate::crypto::now_unix_secs()).await {
         tracing::warn!(session_id, error = %err, "failed to roll back newly issued session");
     }
 }
 
-#[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "kz"))]
+#[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "kz", feature = "webauthn"))]
 async fn finalize_session_json_response(
     service: &AuthService,
     headers: &HeaderMap,
@@ -1056,7 +1188,15 @@ struct LogoutAllResponse {
     revoked_sessions: u64,
 }
 
-#[cfg(any(feature = "local", feature = "ldap", feature = "totp", feature = "oidc", feature = "kz"))]
+#[cfg(any(
+    feature = "local",
+    feature = "ldap",
+    feature = "totp",
+    feature = "oidc",
+    feature = "kz",
+    feature = "saml",
+    feature = "webauthn"
+))]
 async fn revoke_existing_cookie_session(
     service: &AuthService,
     headers: &HeaderMap,
@@ -1583,25 +1723,22 @@ where
     };
     match auth_state.service.revoke_api_token(&principal, &id, false, &ctx).await {
         Ok(Some(summary)) => Json(summary).into_response(),
-        Ok(None) => problem_response(&ProblemDetails {
-            problem_type: "urn:unbatch:auth:not-found".into(),
-            title: "Not found".into(),
-            status: 404,
-            detail: "API token not found".into(),
-            retry_after_secs: None,
-            challenge_token: None,
-            code: None,
-        }),
+        Ok(None) => not_found_response("API token not found"),
         Err(err) => AuthHttpError(err).into_response(),
     }
 }
 
 // ── OIDC Handlers ──────────────────────────────────────────────────────────
 
-#[cfg(feature = "oidc")]
-fn oidc_cookie_path(mount_prefix: &str) -> String {
+#[cfg(any(feature = "oidc", feature = "saml"))]
+fn auth_cookie_path(mount_prefix: &str) -> String {
     let normalized = crate::normalize_mount_prefix(mount_prefix);
     if normalized.is_empty() { "/".to_owned() } else { normalized }
+}
+
+#[cfg(feature = "oidc")]
+fn oidc_cookie_path(mount_prefix: &str) -> String {
+    auth_cookie_path(mount_prefix)
 }
 
 #[cfg(feature = "oidc")]

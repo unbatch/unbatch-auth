@@ -35,8 +35,9 @@ use roxmltree::{Document, Node, NodeId, NodeType, ParsingOptions};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::crypto::{ct_eq, generate_random_hex};
+use crate::crypto::{ct_eq, generate_random_hex, sha256_hex};
 use crate::error::AuthError;
+use crate::principal::SecretString;
 use crate::providers::normalize_provider_slug;
 
 /// Maximum decoded SAML Response XML size (512 KiB).
@@ -45,6 +46,12 @@ pub const MAX_SAML_RESPONSE_BYTES: usize = 512 * 1024;
 pub const MAX_SAML_RESPONSE_B64_BYTES: usize = 716 * 1024;
 /// Maximum `IdP` metadata XML size (1 MiB).
 pub const MAX_IDP_METADATA_BYTES: usize = 1024 * 1024;
+/// Maximum accepted horizon for SAML assertion `NotOnOrAfter` relative to `now_unix` (24 hours).
+///
+/// OASIS SAML 2.0 Core §4.1.4.5 requires the SP assertion replay cache to retain every accepted
+/// `Assertion/@ID` at least until its `NotOnOrAfter` expires; bounding `NotOnOrAfter` guarantees
+/// no accepted assertion can outlive its replay-cache entry.
+pub const MAX_SAML_ASSERTION_LIFETIME_SECS: i64 = 86_400;
 /// Maximum decoded X.509 certificate DER size (64 KiB).
 const MAX_CERT_DER_BYTES: usize = 64 * 1024;
 /// Maximum XML DOM nodes permitted in `roxmltree`.
@@ -60,6 +67,74 @@ const MAX_REDIRECT_URL_BYTES: usize = 16 * 1024;
 pub const SAML_REQUEST_CHALLENGE_KIND: &str = "saml_authn_request";
 /// `ChallengeStore` kind for single-use SAML `Assertion/@ID` replay protection.
 pub const SAML_REPLAY_CHALLENGE_KIND: &str = "saml_assertion_replay";
+
+/// Returns the provider-scoped [`crate::ChallengeStore`] kind for in-flight SAML `AuthnRequest` state.
+#[must_use]
+pub fn saml_request_challenge_kind(provider: &str) -> String {
+    format!("{SAML_REQUEST_CHALLENGE_KIND}:{provider}")
+}
+
+/// Returns the provider-scoped [`crate::ChallengeStore`] kind for SAML `Assertion/@ID` replay entries.
+#[must_use]
+pub fn saml_replay_challenge_kind(provider: &str) -> String {
+    format!("{SAML_REPLAY_CHALLENGE_KIND}:{provider}")
+}
+
+/// Computes a collision-free hashed [`crate::ChallengeStore`] key for an in-flight SAML request ID.
+#[must_use]
+pub fn saml_request_storage_key(provider: &str, request_id: &str) -> String {
+    format!("saml_req:{}", sha256_hex(format!("{provider}:{request_id}").as_bytes()))
+}
+
+/// Computes a collision-free hashed [`crate::ChallengeStore`] key for a consumed SAML `Assertion/@ID`.
+#[must_use]
+pub fn saml_replay_storage_key(provider: &str, assertion_id: &str) -> String {
+    format!("saml_replay:{}", sha256_hex(format!("{provider}:{assertion_id}").as_bytes()))
+}
+
+/// Computes the browser-bound Login CSRF cookie hash (`SHA-256("{provider}:{relay_state}")`).
+#[must_use]
+pub fn saml_state_cookie_hash(provider: &str, relay_state: &str) -> String {
+    sha256_hex(format!("{provider}:{relay_state}").as_bytes())
+}
+
+/// Safely extracts `InResponseTo` from the root `<samlp:Response>` of a base64-encoded `SAMLResponse`
+/// without trusting any claim (enforces size limits, UTF-8, `allow_dtd: false`, and `MAX_XML_NODES`).
+///
+/// Rejects unsolicited IdP-initiated responses lacking `InResponseTo`.
+///
+/// # Errors
+/// Returns [`AuthError::InvalidCredentials`] if the payload is oversized, invalid base64/UTF-8/XML,
+/// contains a DTD/`<!DOCTYPE`, is not `<samlp:Response>`, or lacks a valid `InResponseTo` attribute.
+pub fn extract_saml_in_response_to(saml_response_b64: &str) -> Result<String, AuthError> {
+    if saml_response_b64.is_empty() || saml_response_b64.len() > MAX_SAML_RESPONSE_B64_BYTES {
+        return Err(AuthError::InvalidCredentials);
+    }
+    let cleaned_b64: String = saml_response_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if cleaned_b64.is_empty() {
+        return Err(AuthError::InvalidCredentials);
+    }
+    let decoded = BASE64_STD.decode(cleaned_b64.as_bytes()).map_err(|_| AuthError::InvalidCredentials)?;
+    if decoded.is_empty() || decoded.len() > MAX_SAML_RESPONSE_BYTES {
+        return Err(AuthError::InvalidCredentials);
+    }
+    let xml = std::str::from_utf8(&decoded).map_err(|_| AuthError::InvalidCredentials)?;
+    let doc = Document::parse_with_options(
+        xml,
+        ParsingOptions { allow_dtd: false, nodes_limit: MAX_XML_NODES, ..ParsingOptions::default() },
+    )
+    .map_err(|_| AuthError::InvalidCredentials)?;
+    let root = doc.root_element();
+    if root.tag_name().namespace() != Some(SAMLP_NS) || root.tag_name().name() != "Response" {
+        return Err(AuthError::InvalidCredentials);
+    }
+    let in_response_to = root
+        .attribute("InResponseTo")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+        .ok_or(AuthError::InvalidCredentials)?;
+    Ok(in_response_to.to_owned())
+}
 
 // SAML 2.0 & XMLDSig standard URIs
 const SAMLP_NS: &str = "urn:oasis:names:tc:SAML:2.0:protocol";
@@ -461,6 +536,34 @@ pub struct SamlAuthnRequest {
     pub expires_at: i64,
 }
 
+/// Output of starting a stateful SP-initiated SAML 2.0 login flow via [`crate::AuthService::start_saml_login`].
+///
+/// `Debug` redacts `relay_state` and `redirect_url` so browser state tokens never leak into logs.
+#[non_exhaustive]
+#[derive(Clone)]
+pub struct SamlStartResult {
+    pub request_id: String,
+    pub binding: SamlBinding,
+    pub redirect_url: String,
+    pub post_action_url: String,
+    pub post_saml_request_b64: String,
+    pub relay_state: SecretString,
+    pub expires_at: i64,
+}
+
+impl fmt::Debug for SamlStartResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SamlStartResult")
+            .field("request_id", &self.request_id)
+            .field("binding", &self.binding)
+            .field("redirect_url", &"[REDACTED]")
+            .field("post_action_url", &self.post_action_url)
+            .field("relay_state", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Verified SAML 2.0 identity extracted from a cryptographically verified `<samlp:Response>`.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,6 +577,9 @@ pub struct SamlVerifiedIdentity {
     pub name_id_format: Option<String>,
     pub session_index: Option<String>,
     pub session_not_on_or_after: Option<i64>,
+    /// Verified `<saml:Conditions NotOnOrAfter="...">` Unix timestamp (seconds), used for replay cache TTL.
+    #[serde(default)]
+    pub not_on_or_after: Option<i64>,
     pub username: String,
     pub email: Option<String>,
     pub display_name: Option<String>,
@@ -860,6 +966,11 @@ impl SamlProvider {
             if now_unix >= not_on_or_after.saturating_add(self.config.clock_skew_secs) {
                 return Err(reject("SubjectConfirmationData expired"));
             }
+            let max_allowed_nooa =
+                now_unix.saturating_add(MAX_SAML_ASSERTION_LIFETIME_SECS).saturating_add(self.config.clock_skew_secs);
+            if not_on_or_after > max_allowed_nooa {
+                return Err(reject("SubjectConfirmationData NotOnOrAfter exceeds maximum assertion lifetime"));
+            }
             if let Some(not_before_str) = scd.attribute("NotBefore") {
                 let not_before = parse_xs_datetime_utc(not_before_str)
                     .map_err(|_| reject("invalid SubjectConfirmationData NotBefore"))?;
@@ -900,6 +1011,11 @@ impl SamlProvider {
             parse_xs_datetime_utc(nooa_str).map_err(|_| reject("invalid Conditions NotOnOrAfter"))?;
         if now_unix >= cond_not_on_or_after.saturating_add(self.config.clock_skew_secs) {
             return Err(reject("Assertion Conditions NotOnOrAfter expired"));
+        }
+        let max_allowed_cond_nooa =
+            now_unix.saturating_add(MAX_SAML_ASSERTION_LIFETIME_SECS).saturating_add(self.config.clock_skew_secs);
+        if cond_not_on_or_after > max_allowed_cond_nooa {
+            return Err(reject("Assertion Conditions NotOnOrAfter exceeds maximum assertion lifetime"));
         }
 
         // OASIS SAML 2.0 Core §2.5.1.4: EVERY <AudienceRestriction> must be satisfied (AND across
@@ -978,6 +1094,7 @@ impl SamlProvider {
             name_id_format,
             session_index,
             session_not_on_or_after,
+            not_on_or_after: Some(cond_not_on_or_after),
             username,
             email,
             display_name,
