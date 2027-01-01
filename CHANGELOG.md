@@ -4,6 +4,11 @@ All notable changes to `unbatch-auth` are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-02
+
+### Fixed
+- `postgres` + `webauthn`: Cast `$2` explicitly to `BIGINT` (`$2::bigint`) in `PgAuthStore::update_sign_count` so PostgreSQL prepared-statement parameter type inference binds `$2` as `INT8` (matching Rust `i64` across the full `u32` counter range) instead of inferring `INT4` from `$2 = 0`.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added

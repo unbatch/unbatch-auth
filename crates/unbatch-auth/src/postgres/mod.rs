@@ -1848,11 +1848,11 @@ impl WebAuthnCredentialStore for PgAuthStore {
         let rows = client
             .execute(
                 "UPDATE auth_webauthn_credentials
-                 SET sign_count = $2,
+                 SET sign_count = $2::bigint,
                      backup_state = $3,
                      last_used_at = $4
                  WHERE credential_id = $1
-                   AND (($2 = 0 AND sign_count = 0) OR $2 > sign_count)",
+                   AND (($2::bigint = 0 AND sign_count = 0) OR $2::bigint > sign_count)",
                 &[&credential_id_b64, &new_count_i64, &backup_state, &last_used_at],
             )
             .await
